@@ -12,8 +12,9 @@
   завершённых, а не ``avg_wait_min`` агрегатов — это ожидание назначения,
   design решение 2), выручка по формуле §10.15 M2, доля дефицитных
   зона-бакетов (правило контракта, design решение 3), переключения тарифа на
-  зону в сутки, часы вызванных водителей из ``meta.json`` и часовой ряд
-  кумулятивной выручки;
+  зону в сутки, часы вызванных водителей из ``meta.json``, часовой ряд
+  кумулятивной выручки, часовой ряд накопленных необслуженных заказов и
+  среднее ожидание подачи по часам окна;
 - :func:`accuracy_vs_base` — MAE спроса и precision/recall/F1 дефицита
   тень-моделей ``mlp``/``lstm`` **против факта ветки A** (design решение 6):
   факт B/C/D искажён действием политики (self-fulfilling prophecy);
@@ -130,6 +131,8 @@ def _empty_outcomes(hours: int) -> dict:
         "deterred": None,
         "saved": None,
         "revenue_series": [0.0] * max(hours, 0),
+        "unserved_series": [0] * max(hours, 0),
+        "avg_wait_series": [None] * max(hours, 0),
     }
 
 
@@ -303,6 +306,53 @@ def _revenue_and_series(
     return revenue, series
 
 
+def _unserved_and_wait_series(
+    conn: sqlite3.Connection,
+    window: CompareWindow,
+    hours: int,
+) -> tuple[list[int], list[float | None]]:
+    """Часовой кумулятивный ряд необслуженных и среднее ожидание подачи.
+
+    Необслуженные — заказы окна со статусом ``unfulfilled`` или ``cancelled``
+    по ``created_at``: точка ``i`` — накопленная сумма за часы ``0..i``.
+    Среднее ожидание — ``pickup_at − created_at`` завершённых заказов,
+    созданных в этот час (``None``, если таких нет). Один проход по ``trips``
+    окна, границы — полуинтервал ``[start, end)``.
+    """
+
+    count = max(hours, 0)
+    per_hour = [0] * count
+    wait_sum = [0.0] * count
+    wait_count = [0] * count
+    if count:
+        rows = conn.execute(
+            "SELECT created_at, status, pickup_at FROM trips"
+            " WHERE status IN ('completed', 'unfulfilled', 'cancelled')"
+            " AND created_at >= ? AND created_at < ?"
+            " ORDER BY trip_id",
+            (to_iso(window.start), to_iso(window.end)),
+        )
+        for created_at, status, pickup_at in rows:
+            created = from_iso(created_at)
+            hour = int((created - window.start).total_seconds() // 3600)
+            if hour < 0 or hour >= count:
+                continue
+            if status in ("unfulfilled", "cancelled"):
+                per_hour[hour] += 1
+            elif status == "completed" and pickup_at is not None:
+                wait_sum[hour] += (from_iso(pickup_at) - created).total_seconds() / 60.0
+                wait_count[hour] += 1
+    series: list[int] = []
+    running = 0
+    for value in per_hour:
+        running += value
+        series.append(running)
+    avg_wait: list[float | None] = [
+        (wait_sum[i] / wait_count[i]) if wait_count[i] else None for i in range(count)
+    ]
+    return series, avg_wait
+
+
 def branch_outcomes(
     db: str | Path,
     cfg: AppConfig,
@@ -315,10 +365,13 @@ def branch_outcomes(
     ``unserved`` (= истёкшие + отказы), ``avg_wait_min``, ``revenue``,
     ``deficit_share``, ``price_switches``, ``callout_hours`` (из ``meta.json``;
     ``null`` без файла), заглушки относительных ``deterred``/``saved``
-    (заполняет :func:`build_compare` по ветке A) и ``revenue_series``
-    (``ml.test_days × 24`` точек кумулятивной выручки). Нет файла, пустая или
-    чужая БД — нули и ``null`` без исключений; соединение read-only, файл мира
-    не меняется.
+    (заполняет :func:`build_compare` по ветке A), ``revenue_series``
+    (``ml.test_days × 24`` точек кумулятивной выручки), ``unserved_series``
+    (накопленные ``unfulfilled + cancelled`` по часам окна; последняя точка
+    равна ``unserved``) и ``avg_wait_series`` (среднее ожидание подачи
+    завершённых заказов по часам окна, ``null`` — завершённых в часе нет).
+    Нет файла, пустая или чужая БД — нули и ``null`` без исключений;
+    соединение read-only, файл мира не меняется.
     """
 
     hours = cfg.ml.test_days * 24
@@ -334,13 +387,17 @@ def branch_outcomes(
             empty["callout_hours"] = callout_hours
             return empty
         revenue, series = _revenue_and_series(conn, cfg, path_min, window, hours)
+        unserved_series, avg_wait_series = _unserved_and_wait_series(conn, window, hours)
         unfulfilled = _trip_counts(conn, "unfulfilled", window)
         cancelled = _trip_counts(conn, "cancelled", window)
+        unserved = unfulfilled + cancelled
+        if unserved_series:
+            unserved_series[-1] = unserved  # последняя точка = итог окна
         return {
             "trips": _trip_counts(conn, "completed", window),
             "unfulfilled": unfulfilled,
             "cancelled": cancelled,
-            "unserved": unfulfilled + cancelled,
+            "unserved": unserved,
             "avg_wait_min": _avg_wait_min(conn, window),
             "revenue": revenue,
             "deficit_share": _deficit_share(conn, window),
@@ -349,6 +406,8 @@ def branch_outcomes(
             "deterred": None,
             "saved": None,
             "revenue_series": series,
+            "unserved_series": unserved_series,
+            "avg_wait_series": avg_wait_series,
             "tariff_mix": _tariff_mix(conn, window),
         }
     except sqlite3.Error:
@@ -520,6 +579,8 @@ def build_compare(cfg: AppConfig, worlds_dir: str | Path | None = None) -> dict:
                     "outcomes": dict.fromkeys(OUTCOME_KEYS),
                     "delta": dict.fromkeys(OUTCOME_KEYS),
                     "revenue_series": None,
+                    "unserved_series": None,
+                    "avg_wait_series": None,
                     "tariff_mix": [],
                 }
             )
@@ -537,6 +598,8 @@ def build_compare(cfg: AppConfig, worlds_dir: str | Path | None = None) -> dict:
                 "outcomes": outcomes,
                 "delta": None,  # заполняется после сбора базы A
                 "revenue_series": raw["revenue_series"],
+                "unserved_series": raw["unserved_series"],
+                "avg_wait_series": raw["avg_wait_series"],
                 "tariff_mix": raw.get("tariff_mix", []),
             }
         )

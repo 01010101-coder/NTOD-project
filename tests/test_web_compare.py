@@ -249,6 +249,52 @@ def test_branch_outcomes_manual(tmp_path):
     assert series[1] == pytest.approx(1150.0)  # плюс заказ часа 1
     assert series[-1] == pytest.approx(outcomes["revenue"])
 
+    # Накопленные необслуженные: час 0 — unfulfilled + cancelled, дальше плато.
+    unserved_series = outcomes["unserved_series"]
+    assert len(unserved_series) == 24
+    assert unserved_series == sorted(unserved_series)
+    assert unserved_series[0] == 2
+    assert unserved_series[1] == 2
+    assert unserved_series[-1] == outcomes["unserved"] == 2
+    # Среднее ожидание подачи по часам: 8 и 10 минут, пустые часы — null.
+    avg_wait_series = outcomes["avg_wait_series"]
+    assert len(avg_wait_series) == 24
+    assert avg_wait_series[0] == pytest.approx(8.0)
+    assert avg_wait_series[1] == pytest.approx(10.0)
+    assert avg_wait_series[2] is None
+
+
+def test_branch_outcomes_harm_series_by_hour(tmp_path):
+    """Ряды вреда: накопление по часам created_at и ожидание только completed."""
+
+    db = make_db(
+        tmp_path / "a-base.db",
+        trips=[
+            _trip(datetime(2026, 11, 3, 0, 5), status="cancelled"),
+            _trip(datetime(2026, 11, 3, 1, 10), status="unfulfilled"),
+            _trip(
+                datetime(2026, 11, 3, 2, 0),
+                pickup_at=datetime(2026, 11, 3, 2, 5),
+            ),
+            _trip(
+                datetime(2026, 11, 3, 2, 30),
+                pickup_at=datetime(2026, 11, 3, 2, 40),
+            ),
+            # Вне окна — не попадает в ряды.
+            _trip(datetime(2026, 11, 2, 23, 55), status="unfulfilled"),
+            _trip(datetime(2026, 11, 4, 0, 0), status="cancelled"),
+        ],
+    )
+    cfg = compare_config()
+    outcomes = branch_outcomes(db, cfg, cfg_path_min(cfg), compare_test_window(cfg))
+    assert outcomes["unserved_series"][:5] == [1, 2, 2, 2, 2]
+    assert outcomes["unserved_series"][-1] == outcomes["unserved"] == 2
+    # В часе 2 два завершённых заказа с ожиданием 5 и 10 минут → 7.5.
+    assert outcomes["avg_wait_series"][2] == pytest.approx(7.5)
+    assert outcomes["avg_wait_series"][0] is None
+    assert outcomes["avg_wait_series"][1] is None
+    assert outcomes["avg_wait_series"][-1] is None
+
 
 def cfg_path_min(cfg: AppConfig):
     """Матрица кратчайших путей конфига (``build_city`` без побочных эффектов)."""
@@ -270,6 +316,8 @@ def test_branch_outcomes_empty_db(tmp_path):
     assert outcomes["revenue"] == 0.0
     assert outcomes["deficit_share"] is None
     assert outcomes["revenue_series"] == [0.0] * 24
+    assert outcomes["unserved_series"] == [0] * 24
+    assert outcomes["avg_wait_series"] == [None] * 24
 
 
 def test_branch_outcomes_missing_db(tmp_path):
@@ -281,6 +329,8 @@ def test_branch_outcomes_missing_db(tmp_path):
     )
     assert outcomes["trips"] == 0 and outcomes["avg_wait_min"] is None
     assert outcomes["revenue_series"] == [0.0] * 24
+    assert outcomes["unserved_series"] == [0] * 24
+    assert outcomes["avg_wait_series"] == [None] * 24
 
 
 # ── 1.2 Точность против A ──
@@ -429,6 +479,8 @@ def test_build_compare_deltas_and_order(tmp_path):
     assert b_reactive["outcomes"] == dict.fromkeys(OUTCOME_KEYS)  # null-исходы
     assert b_reactive["delta"] == dict.fromkeys(OUTCOME_KEYS)
     assert b_reactive["revenue_series"] is None
+    assert b_reactive["unserved_series"] is None
+    assert b_reactive["avg_wait_series"] is None
 
     assert c_mlp["outcomes"]["revenue"] == pytest.approx(1050.0)
     assert c_mlp["delta"]["revenue"] == pytest.approx(5.0)
@@ -440,6 +492,10 @@ def test_build_compare_deltas_and_order(tmp_path):
     assert len(a_base["revenue_series"]) == 24
     assert a_base["revenue_series"][-1] == pytest.approx(1000.0)
     assert c_mlp["revenue_series"][-1] == pytest.approx(1050.0)
+    assert a_base["unserved_series"] == [0] * 24
+    assert len(a_base["avg_wait_series"]) == 24
+    assert a_base["avg_wait_series"][12] == pytest.approx(5.0)  # заказ 12:00 → подача 12:05
+    assert a_base["avg_wait_series"][0] is None
     # Распределение тарифов: у отсутствующей ветки пусто, у существующей — сумма = бакеты.
     assert b_reactive["tariff_mix"] == []
     assert all(item["count"] > 0 for item in a_base["tariff_mix"])
@@ -553,9 +609,13 @@ def test_api_compare_response(tmp_path):
         "outcomes",
         "delta",
         "revenue_series",
+        "unserved_series",
+        "avg_wait_series",
         "tariff_mix",
     }
     assert by_name["c-mlp"]["delta"]["revenue"] == pytest.approx(5.0)
+    assert len(by_name["c-mlp"]["unserved_series"]) == 24
+    assert len(by_name["c-mlp"]["avg_wait_series"]) == 24
     assert by_name["b-reactive"]["exists"] is False
 
 
@@ -628,10 +688,16 @@ def test_static_compare_tab(tmp_path):
         "compare-grid",
         "compare-window",
         "compare-table",
+        "compare-kpi-grid",
         "compare-revenue-panel",
         "compare-legend",
         "revenue-chart",
         "compare-revenue-note",
+        "compare-unserved-panel",
+        "unserved-chart",
+        "compare-unserved-note",
+        "compare-wait-panel",
+        "avg-wait-chart",
         "compare-accuracy-panel",
         "compare-accuracy",
     ):
@@ -665,6 +731,12 @@ def test_static_compare_tab(tmp_path):
     assert "ensureCompareLoaded" in script
     assert "redrawCompare" in script
     assert "LabCharts.drawTimeSeries" in script
+    # Графики вреда: накопленные необслуженные и ожидание рядом с выручкой.
+    assert "unserved_series" in script
+    assert "avg_wait_series" in script
+    assert "unserved-chart" in script
+    assert "avg-wait-chart" in script
+    assert "#compare-kpi-grid" in style
 
 
 # ── Исходы финального мира: отказы, переключения цены, вызов (change world-final-config) ──

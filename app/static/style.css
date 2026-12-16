@@ -843,6 +843,172 @@ body[data-tab="compare"] .city-only { display: none; }
   font-style: italic;
 }
 
+/* ── Планирование 60/120 мин в «Лаборатории» (change web-kpi-whatif) ── */
+
+#planning-table table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+#planning-table th,
+#planning-table td {
+  border-bottom: 1px solid var(--border);
+  padding: 7px 10px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+#planning-table th { color: var(--muted); font-weight: 500; font-size: 12px; }
+
+#planning-table td:first-child,
+#planning-table th:first-child,
+#planning-table td:nth-child(2),
+#planning-table th:nth-child(2) { text-align: left; }
+
+#planning-table tbody tr:hover td { background: rgba(255, 255, 255, 0.02); }
+#planning-table td.best { color: var(--green); font-weight: 600; }
+
+.planning-artifacts { display: flex; flex-wrap: wrap; gap: 8px; }
+
+.planning-artifact {
+  padding: 5px 9px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* ── Динамика KPI тест-недели на «Сравнении» ── */
+
+#compare-kpi-grid {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+#compare-kpi-grid .lab-card.wide { grid-column: 1 / -1; }
+
+/* ── Панель what-if / шок-теста на «Городе» (change web-kpi-whatif) ── */
+
+#whatif {
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  z-index: 3;
+  width: 330px;
+  max-height: calc(100% - 32px);
+  overflow-y: auto;
+  background: rgba(20, 23, 28, 0.96);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+}
+
+#whatif.collapsed { width: auto; overflow: visible; }
+
+.whatif-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+#whatif.collapsed .whatif-head { width: auto; }
+.whatif-caret { color: var(--accent); font-family: var(--mono); }
+
+.whatif-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--border);
+}
+
+#whatif.collapsed .whatif-body { display: none; }
+#whatif-form { display: flex; flex-direction: column; gap: 8px; }
+
+.wi-check { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12.5px; }
+.wi-check input { accent-color: var(--accent); }
+.wi-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.wi-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; color: var(--muted); font-size: 11.5px; }
+
+.wi-field select,
+.wi-field input {
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  padding: 3px 7px;
+  background: var(--panel-2);
+  border: 1px solid var(--border-2);
+  border-radius: 6px;
+  color: var(--text);
+  font-size: 12px;
+  outline: none;
+}
+
+.wi-field select:focus, .wi-field input:focus { border-color: var(--accent); }
+
+.wi-run {
+  height: 32px;
+  border: 1px solid #3a3320;
+  border-radius: 6px;
+  background: rgba(245, 197, 24, 0.14);
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.wi-run:hover { background: rgba(245, 197, 24, 0.22); }
+.wi-run:disabled { opacity: 0.55; cursor: wait; }
+#whatif-status { margin: 0; }
+#whatif-status.error { color: var(--red); }
+#whatif-result { display: flex; flex-direction: column; gap: 10px; }
+
+.wi-kpis {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--border);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.wi-kpi { background: var(--panel); padding: 8px 10px; }
+.wi-kpi span { display: block; font-size: 11px; color: var(--muted); }
+.wi-kpi b { display: block; margin-top: 2px; font-size: 15px; font-weight: 500; }
+.wi-kpi small { display: block; margin-top: 1px; font-size: 10.5px; color: var(--dim); }
+
+#whatif-zones table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+#whatif-zones th,
+#whatif-zones td {
+  border-bottom: 1px solid var(--border);
+  padding: 4px 5px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+#whatif-zones th { color: var(--muted); font-weight: 500; }
+#whatif-zones th:first-child, #whatif-zones td:first-child { text-align: left; }
+#whatif-zones tr.wi-shock td { color: var(--accent); }
+
 /* ── Узкие экраны ── */
 
 @media (max-width: 1400px) {
@@ -854,6 +1020,7 @@ body[data-tab="compare"] .city-only { display: none; }
   #zone-card { display: none; }
   .summary > div { min-width: 0; }
   .legend .lg-fact, .legend .lg-fc { display: none; }
+  #compare-kpi-grid { grid-template-columns: 1fr; }
 }
 
 @media (max-height: 760px) {

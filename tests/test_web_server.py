@@ -25,13 +25,14 @@ import time
 import urllib.request
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.server import EPOCH_LABEL, create_app
 from common.config import AppConfig
 from common.timeutil import add_minutes, from_iso, to_iso
 from simulator.branches import BRANCHES
-from storage.repo import insert_forecasts
+from storage.repo import insert_forecasts, insert_zone_metrics
 from storage.schema import init_db
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -705,3 +706,239 @@ def test_world_forecasts(tmp_path):
         # Неизвестное имя — 404; мир без файла БД — пустой список без ошибки.
         assert client.get("/api/worlds/nope/forecasts").status_code == 404
         assert client.get("/api/worlds/b-reactive/forecasts").json()["rows"] == []
+
+
+# ── Планирование в «Лаборатории» и what-if на «Городе» (change web-kpi-whatif) ──
+
+
+def test_api_ml_planning_empty_data(tmp_path):
+    """GET /api/ml/planning без БД и артефактов: 200, пустые структуры и причина."""
+
+    cfg = micro_config()
+    cfg = cfg.model_copy(
+        update={
+            "ml": cfg.ml.model_copy(
+                update={
+                    "db": str(tmp_path / "nope.db"),
+                    "planning": cfg.ml.planning.model_copy(
+                        update={"artifacts_root": str(tmp_path / "planning")}
+                    ),
+                }
+            )
+        }
+    )
+    with TestClient(create_app(cfg, days=0.05, tick_interval=None)) as client:
+        response = client.get("/api/ml/planning")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["horizons_min"] == [60, 120]
+    assert data["window_min"] == 30
+    assert data["rows"] == []
+    assert data["artifacts"] == []
+    assert data["evaluation_error"] and "не найдена" in data["evaluation_error"]
+
+
+def test_api_ml_planning_rows_artifacts_and_cache(tmp_path, monkeypatch):
+    """plan-eval-строки и метаданные artifacts/planning; повторный запрос из кэша."""
+
+    planning_root = tmp_path / "planning"
+    for family, best_epoch in (("mlp", 7), ("lstm", 5)):
+        model_dir = planning_root / f"{family}-v1-2026-12-01"
+        model_dir.mkdir(parents=True)
+        metrics = {
+            "model_version": model_dir.name,
+            "arch": family,
+            "horizons_min": [60, 120],
+            "window_min": 30,
+            "best_epoch": best_epoch,
+            "val": {"60": {"ap": 0.5, "roc_auc": 0.7, "harm_top15": 0.4}},
+            "test": {
+                "60": {"ap": 0.6, "roc_auc": 0.8, "harm_top15": 0.5},
+                "120": {"ap": 0.4, "roc_auc": 0.65, "harm_top15": 0.35},
+            },
+        }
+        (model_dir / "metrics.json").write_text(json.dumps(metrics), encoding="utf-8")
+
+    db = tmp_path / "epoch.db"
+    conn = sqlite3.connect(db)
+    try:
+        init_db(conn)
+        insert_zone_metrics(
+            conn,
+            [
+                {
+                    "ts": from_iso("2026-11-02 00:00:00"),
+                    "zone_id": 0,
+                    "requests": 1,
+                    "completed": 1,
+                    "unfulfilled": 0,
+                    "free_drivers": 1,
+                    "busy_drivers": 0,
+                    "avg_wait_min": 0.0,
+                    "supply_demand_ratio": 1.0,
+                    "is_rain": 0,
+                    "event": "",
+                    "price_multiplier": 1.0,
+                }
+            ],
+        )
+    finally:
+        conn.close()
+    cfg = micro_config()
+    cfg = cfg.model_copy(
+        update={
+            "ml": cfg.ml.model_copy(
+                update={
+                    "db": str(db),
+                    "planning": cfg.ml.planning.model_copy(
+                        update={"artifacts_root": str(planning_root)}
+                    ),
+                }
+            )
+        }
+    )
+    expected_rows = [
+        {"model": "календарь", "horizon_min": 60, "ap": 0.2, "roc_auc": 0.55, "harm_top15": 0.15},
+        {"model": "mlp", "horizon_min": 60, "ap": 0.5, "roc_auc": 0.7, "harm_top15": 0.4},
+        {"model": "календарь", "horizon_min": 120, "ap": 0.1, "roc_auc": 0.52, "harm_top15": 0.1},
+        {"model": "lstm", "horizon_min": 120, "ap": 0.45, "roc_auc": 0.66, "harm_top15": 0.33},
+    ]
+    calls = {"count": 0}
+
+    def fake_evaluate(source, ml_cfg, *, zones, start, artifacts_root):
+        calls["count"] += 1
+        assert ml_cfg.planning.horizons_min == [60, 120]
+        assert Path(artifacts_root) == planning_root
+        return expected_rows
+
+    monkeypatch.setattr("app.planning_eval.evaluate_planning", fake_evaluate)
+    with TestClient(create_app(cfg, days=0.05, tick_interval=None)) as client:
+        first = client.get("/api/ml/planning")
+        second = client.get("/api/ml/planning")
+
+    assert first.status_code == second.status_code == 200
+    data = first.json()
+    assert data["rows"] == expected_rows
+    assert data["evaluation_error"] is None
+    assert [artifact["family"] for artifact in data["artifacts"]] == ["mlp", "lstm"]
+    mlp = data["artifacts"][0]
+    assert mlp["model_version"] == "mlp-v1-2026-12-01"
+    assert mlp["best_epoch"] == 7
+    assert mlp["horizons_min"] == [60, 120]
+    assert mlp["test"]["120"]["ap"] == pytest.approx(0.4)
+    assert calls["count"] == 1  # второй запрос обслужен кэшем сигнатур
+
+
+def test_api_whatif_run_and_validation():
+    """POST /api/whatif: однодневный прогон, сводка/зоны, валидация 422."""
+
+    cfg = micro_config(population={"scale": 1.0}, drivers={"count": 2, "wait_limit_min": 6})
+    with TestClient(create_app(cfg, days=0.05, tick_interval=None)) as client:
+        response = client.post(
+            "/api/whatif",
+            json={
+                "rain": True,
+                "shock_zone": 1,
+                "shock_mult": 2.0,
+                "policy_mode": "reactive",
+                "policy_threshold": 0.5,
+            },
+        )
+        baseline = client.post("/api/whatif", json={"policy_mode": "none"})
+        bad_zone = client.post("/api/whatif", json={"shock_zone": 99})
+        bad_mult = client.post("/api/whatif", json={"shock_mult": 10.0})
+        bad_mode = client.post("/api/whatif", json={"policy_mode": "action"})
+        bad_extra = client.post("/api/whatif", json={"unknown": 1})
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["window"] == {
+        "start": "2026-11-02 00:00:00",
+        "end": "2026-11-03 00:00:00",
+    }
+    assert data["params"] == {
+        "rain": True,
+        "shock_zone": 1,
+        "shock_mult": 2.0,
+        "policy_mode": "reactive",
+        "policy_threshold": 0.5,
+    }
+    summary = data["summary"]
+    assert summary["seed"] == cfg.seed
+    assert summary["unserved"] == summary["unfulfilled"] + summary["cancelled"]
+    assert summary["trips_total"] == summary["completed"] + summary["unserved"]
+    assert 0.0 <= summary["unserved_share"] <= 1.0
+    assert summary["unserved_share"] == pytest.approx(
+        summary["unfulfilled_share"] + summary["cancelled_share"]
+    )
+    assert summary["policy_fire_rate"] is not None
+    assert 0.0 <= summary["policy_fire_rate"] <= 1.0
+    assert [zone["zone_id"] for zone in data["zones"]] == [0, 1]
+    assert [zone["name"] for zone in data["zones"]] == ["a", "b"]
+    for zone in data["zones"]:
+        assert zone["unserved"] == zone["unfulfilled"] + zone["cancelled"]
+        assert set(zone) == {
+            "zone_id",
+            "name",
+            "completed",
+            "unfulfilled",
+            "cancelled",
+            "unserved",
+            "avg_wait_min",
+            "deficit_share",
+            "revenue",
+        }
+
+    assert baseline.status_code == 200
+    base_data = baseline.json()
+    assert base_data["params"]["shock_zone"] is None
+    assert base_data["params"]["shock_mult"] == 1.0
+    assert base_data["summary"]["policy_fire_rate"] is None
+    # Дождь и шок спроса поднимают поток заказов относительно тихой базы.
+    assert data["summary"]["trips_total"] > base_data["summary"]["trips_total"]
+
+    assert bad_zone.status_code == 422 and "зона" in bad_zone.json()["detail"]
+    assert bad_mult.status_code == 422
+    assert bad_mode.status_code == 422
+    assert bad_extra.status_code == 422
+
+
+def test_static_planning_and_whatif_ui():
+    """Статика новых секций: planning в «Лаборатории», what-if в «Городе»."""
+
+    with TestClient(create_app(micro_config(), days=0.05, tick_interval=None)) as client:
+        page = client.get("/").text
+        style = client.get("/static/style.css").text
+        app_js = client.get("/static/app.js").text
+        whatif_js = client.get("/static/whatif.js")
+
+    assert whatif_js.status_code == 200
+    for element_id in (
+        "planning-panel",
+        "planning-table",
+        "planning-artifacts",
+        "planning-note",
+        "whatif",
+        "whatif-toggle",
+        "whatif-form",
+        "whatif-rain",
+        "whatif-zone",
+        "whatif-shock",
+        "whatif-policy",
+        "whatif-threshold",
+        "whatif-run",
+        "whatif-status",
+        "whatif-result",
+        "whatif-kpis",
+        "whatif-zones",
+    ):
+        assert f'id="{element_id}"' in page, f"нет элемента {element_id}"
+    assert "/api/ml/planning" in app_js
+    assert "renderPlanning" in app_js
+    assert "planning-table" in app_js
+    assert "/api/whatif" in whatif_js.text
+    assert "shock_zone" in whatif_js.text
+    assert "policy_threshold" in whatif_js.text
+    assert "/static/whatif.js" in page
+    assert "#whatif" in style
+    assert "#planning-table" in style

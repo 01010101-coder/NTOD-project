@@ -571,6 +571,7 @@
     summary: null, // содержимое summary-*.json или null (404)
     forecasts: [], // текущий срез /api/ml/forecasts
     errors: null, // текущий ответ /api/ml/errors
+    planning: null, // ответ /api/ml/planning: plan-eval + артефакты planning
     sel: {
       panelModel: null, // модель панели (loss + калибровка) — по умолчанию последняя сеть
       zone: null, // зона графика факт-vs-прогноз — первая из /api/city
@@ -594,6 +595,9 @@
       'ml-cal-horizon-select',
       'calibration-chart',
       'summary-table',
+      'planning-table',
+      'planning-artifacts',
+      'planning-note',
       'ml-zone-select',
       'ml-horizon-select',
       'ml-fc-model-select',
@@ -853,6 +857,101 @@
     wrap.appendChild(table);
   };
 
+  // Секция горизонтов планирования 60/120 мин (change web-kpi-whatif):
+  // таблица plan-eval «модель × горизонт» и сведения артефактов planning.
+  const planningNum = (value) =>
+    typeof value === 'number' && Number.isFinite(value) ? value.toFixed(3) : '—';
+
+  const renderPlanning = () => {
+    const wrap = labEls['planning-table'];
+    const artifactsHost = labEls['planning-artifacts'];
+    const note = labEls['planning-note'];
+    if (!wrap || !artifactsHost || !note) return;
+    wrap.innerHTML = '';
+    artifactsHost.innerHTML = '';
+    const data = lab.planning;
+    const rows = data?.rows || [];
+    if (rows.length) {
+      const table = document.createElement('table');
+      const thead = document.createElement('thead');
+      const headRow = document.createElement('tr');
+      for (const title of ['модель', 'горизонт', 'AP', 'ROC-AUC', 'доля вреда (топ-15 %)']) {
+        const th = document.createElement('th');
+        th.textContent = title;
+        headRow.appendChild(th);
+      }
+      thead.appendChild(headRow);
+      const tbody = document.createElement('tbody');
+      const bodyRows = [];
+      for (const row of rows) {
+        const tr = document.createElement('tr');
+        const cells = [
+          row.model,
+          `${row.horizon_min} мин`,
+          planningNum(row.ap),
+          planningNum(row.roc_auc),
+          planningNum(row.harm_top15),
+        ].map((value) => {
+          const td = document.createElement('td');
+          td.textContent = value;
+          tr.appendChild(td);
+          return td;
+        });
+        tbody.appendChild(tr);
+        bodyRows.push({ row, cells });
+      }
+      // Лучшее значение метрики в каждом горизонте подсвечивается зелёным.
+      for (const horizon of [...new Set(rows.map((row) => row.horizon_min))]) {
+        const group = bodyRows.filter((entry) => entry.row.horizon_min === horizon);
+        for (const [cellIndex, key] of [
+          [2, 'ap'],
+          [3, 'roc_auc'],
+          [4, 'harm_top15'],
+        ]) {
+          const values = group
+            .map((entry) => entry.row[key])
+            .filter((value) => typeof value === 'number' && Number.isFinite(value));
+          if (!values.length) continue;
+          const best = Math.max(...values);
+          for (const entry of group) {
+            if (entry.row[key] === best) entry.cells[cellIndex].classList.add('best');
+          }
+        }
+      }
+      table.append(thead, tbody);
+      wrap.appendChild(table);
+    } else {
+      const text = document.createElement('p');
+      text.className = 'lab-note';
+      text.textContent = data?.evaluation_error
+        ? `Таблицы plan-eval нет: ${data.evaluation_error}`
+        : 'Таблицы plan-eval нет — выполните python -m ml plan-eval.';
+      wrap.appendChild(text);
+    }
+    const artifacts = data?.artifacts || [];
+    for (const artifact of artifacts) {
+      const chip = document.createElement('div');
+      chip.className = 'planning-artifact';
+      const test = artifact.test || {};
+      const horizons = data?.horizons_min || [];
+      const parts = horizons.map((horizon) => {
+        const metrics = test[String(horizon)] || {};
+        return `H${horizon}: AP ${planningNum(metrics.ap)} · harm15 ${planningNum(metrics.harm_top15)}`;
+      });
+      chip.textContent =
+        `${artifact.model_version} · ${artifact.arch ?? artifact.family} · ` +
+        `эпоха ${artifact.best_epoch ?? '—'} · ${parts.join(' ; ') || 'test-метрик нет'}`;
+      artifactsHost.appendChild(chip);
+    }
+    const noteParts = [];
+    if (data?.horizons_min?.length) noteParts.push(`горизонты ${data.horizons_min.join(' / ')} мин`);
+    if (data?.window_min != null) noteParts.push(`окно цели ${data.window_min} мин`);
+    if (artifacts.length) {
+      noteParts.push(`артефакты: ${artifacts.map((artifact) => artifact.model_version).join(', ')}`);
+    }
+    note.textContent = noteParts.length ? `${noteParts.join(' · ')}.` : '';
+  };
+
   // Кольца F1 детекции дефицита по моделям (горизонт 15 мин) — верх «Лаборатории».
   const MODEL_TITLES = [
     [/^naive-persist/, 'Как сейчас'],
@@ -1074,12 +1173,16 @@
     if (lab.loaded || lab.loading) return;
     lab.loading = true;
     try {
-      const [modelsRes, summaryRes] = await Promise.all([
+      const [modelsRes, summaryRes, planning] = await Promise.all([
         fetch('/api/ml/models'),
         fetch('/api/ml/summary'),
+        fetch('/api/ml/planning')
+          .then((response) => (response.ok ? response.json() : null))
+          .catch(() => null),
       ]);
       lab.models = (await modelsRes.json()).models || [];
       lab.summary = summaryRes.ok ? await summaryRes.json() : null;
+      lab.planning = planning;
       lab.loaded = true;
       if (!lab.models.length) {
         showLabEmpty(true);
@@ -1089,6 +1192,7 @@
       buildLabSelectors();
       renderModelPanel();
       renderSummaryTable();
+      renderPlanning();
       renderLabKpis();
       renderCalibration();
       await loadForecastData();
@@ -1158,6 +1262,9 @@
       'compare-legend',
       'revenue-chart',
       'compare-revenue-note',
+      'unserved-chart',
+      'compare-unserved-note',
+      'avg-wait-chart',
       'compare-accuracy',
     ]) {
       compareEls[id] = document.getElementById(id);
@@ -1260,23 +1367,40 @@
   const drawCompareChart = (data) => {
     if (!data) return;
     const startMs = isoToMs(data.window.start);
-    const series = [];
-    for (const branch of data.branches || []) {
-      if (!branch.exists || !branch.revenue_series) continue;
-      series.push({
-        name: branch.name,
-        color: branchColor(branch.name),
-        points: branch.revenue_series.map((value, index) => ({
+    const existing = (data.branches || []).filter((branch) => branch.exists);
+    const buildSeries = (key, transform = (value) => value) => {
+      const series = [];
+      for (const branch of existing) {
+        const values = branch[key];
+        if (!values) continue;
+        const points = [];
+        values.forEach((value, index) => {
+          if (value == null) return;
           // Точка i — конец часа i окна; текст оси — настенные времена БД.
-          x: startMs + (index + 1) * COMPARE_HOUR_MS,
-          y: value / 1e6,
-        })),
-      });
-    }
-    // Ось Y от нуля не начинается: линии к концу недели различаются на ~0.5 %
-    // (design решение 9), при нуле их не различить.
+          points.push({
+            x: startMs + (index + 1) * COMPARE_HOUR_MS,
+            y: transform(value),
+          });
+        });
+        if (!points.length) continue;
+        series.push({ name: branch.name, color: branchColor(branch.name), points });
+      }
+      return series;
+    };
+    // Ось Y от нуля не начинается: линии выручки к концу недели различаются
+    // на ~0.5 % (design решение 9), при нуле их не различить.
     window.LabCharts.drawTimeSeries(compareEls['revenue-chart'], {
-      series,
+      series: buildSeries('revenue_series', (value) => value / 1e6),
+      includeZero: false,
+      legend: false,
+    });
+    window.LabCharts.drawTimeSeries(compareEls['unserved-chart'], {
+      series: buildSeries('unserved_series'),
+      includeZero: true,
+      legend: false,
+    });
+    window.LabCharts.drawTimeSeries(compareEls['avg-wait-chart'], {
+      series: buildSeries('avg_wait_series'),
       includeZero: false,
       legend: false,
     });
@@ -1287,17 +1411,36 @@
     const base = (data.branches || []).find((branch) => branch.name === 'a-base');
     if (!base?.exists || base.outcomes?.revenue == null) {
       note.textContent = 'Итоговая разница к A недоступна: ветка A не сгенерирована.';
+    } else {
+      const parts = (data.branches || [])
+        .filter((branch) => branch.exists && branch.name !== base.name)
+        .map((branch) => {
+          const delta = branch.delta?.revenue;
+          return delta == null
+            ? `${branch.name}: —`
+            : `${branch.name}: ${delta >= 0 ? '+' : ''}${delta.toFixed(2)} %`;
+        });
+      note.textContent = `Итог тест-недели к A (выручка): ${parts.length ? parts.join(', ') : '—'}.`;
+    }
+    const unservedNote = compareEls['compare-unserved-note'];
+    if (!unservedNote) return;
+    if (!base?.exists || base.outcomes?.unserved == null) {
+      unservedNote.textContent = 'Не обслужено к A недоступно: ветка A не сгенерирована.';
       return;
     }
-    const parts = (data.branches || [])
+    const unservedParts = (data.branches || [])
       .filter((branch) => branch.exists && branch.name !== base.name)
       .map((branch) => {
-        const delta = branch.delta?.revenue;
-        return delta == null
-          ? `${branch.name}: —`
-          : `${branch.name}: ${delta >= 0 ? '+' : ''}${delta.toFixed(2)} %`;
+        const value = branch.outcomes?.unserved;
+        const delta = branch.delta?.unserved;
+        const shown = value == null ? '—' : Math.round(value).toLocaleString('ru-RU');
+        const suffix =
+          delta == null ? '' : ` (${delta >= 0 ? '+' : ''}${delta.toFixed(1)} %)`;
+        return `${branch.name}: ${shown}${suffix}`;
       });
-    note.textContent = `Итог тест-недели к A (выручка): ${parts.length ? parts.join(', ') : '—'}.`;
+    unservedNote.textContent =
+      `Не обслужено за тест-неделю (A: ${Math.round(base.outcomes.unserved).toLocaleString('ru-RU')}): ` +
+      `${unservedParts.length ? unservedParts.join(', ') : '—'}.`;
   };
 
   const renderCompareAccuracy = (accuracy) => {

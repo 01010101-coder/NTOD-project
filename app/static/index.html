@@ -65,6 +65,44 @@
         <span class="lg-fact"><i class="lg-def"></i>дефицит: свободных &lt; заказов / 2</span>
         <span class="lg-fc">вероятность дефицита <i class="lg-scale"><b></b><b></b><b></b></i><span class="mono">0 → 1</span></span>
       </div>
+
+      <div id="whatif" class="whatif collapsed" aria-label="What-if / шок-тест">
+        <button id="whatif-toggle" class="whatif-head" type="button" aria-expanded="false">
+          <span>What-if · шок-тест</span>
+          <span class="whatif-caret" aria-hidden="true">▸</span>
+        </button>
+        <div id="whatif-body" class="whatif-body">
+          <form id="whatif-form">
+            <label class="wi-check"><input type="checkbox" id="whatif-rain"> дождь весь день</label>
+            <div class="wi-row">
+              <label class="wi-field">зона шока
+                <select id="whatif-zone"></select>
+              </label>
+              <label class="wi-field">множитель
+                <input id="whatif-shock" type="number" min="0.25" max="4" step="0.05" value="1.5">
+              </label>
+            </div>
+            <div class="wi-row">
+              <label class="wi-field">режим политики
+                <select id="whatif-policy">
+                  <option value="none" selected>без политики</option>
+                  <option value="reactive">реактивная</option>
+                  <option value="stair">ступени</option>
+                </select>
+              </label>
+              <label class="wi-field">порог
+                <input id="whatif-threshold" type="number" min="0" max="1" step="0.05" value="0.5">
+              </label>
+            </div>
+            <button type="submit" id="whatif-run" class="wi-run">Запустить 1 день</button>
+          </form>
+          <div id="whatif-status" class="lab-note"></div>
+          <div id="whatif-result" class="hidden">
+            <div id="whatif-kpis" class="wi-kpis"></div>
+            <div id="whatif-zones" class="table-wrap"></div>
+          </div>
+        </div>
+      </div>
     </main>
 
     <aside id="zone-card" aria-live="polite">
@@ -170,6 +208,13 @@
         <div id="summary-table" class="table-wrap"></div>
       </section>
 
+      <section class="lab-card wide" id="planning-panel">
+        <h2>Планирование: горизонты 60 / 120 мин <span class="h2-sub">plan-eval · артефакты planning</span></h2>
+        <div id="planning-table" class="table-wrap"></div>
+        <div id="planning-artifacts" class="planning-artifacts"></div>
+        <p id="planning-note" class="lab-note"></p>
+      </section>
+
       <section class="lab-card wide" id="forecast-panel">
         <h2>Факт vs прогноз</h2>
         <div class="lab-selectors">
@@ -242,14 +287,27 @@
         <div id="compare-table" class="table-wrap"></div>
       </section>
 
-      <section class="lab-card wide" id="compare-revenue-panel">
-        <h2>Кумулятивная выручка, млн ₽</h2>
-        <div id="compare-revenue-head">
-          <span id="compare-legend" class="lab-legend"></span>
-        </div>
-        <canvas id="revenue-chart" class="lab-chart tall"></canvas>
-        <p id="compare-revenue-note" class="lab-note"></p>
-      </section>
+      <div id="compare-kpi-grid">
+        <section class="lab-card" id="compare-revenue-panel">
+          <h2>Кумулятивная выручка, млн ₽</h2>
+          <div id="compare-revenue-head">
+            <span id="compare-legend" class="lab-legend"></span>
+          </div>
+          <canvas id="revenue-chart" class="lab-chart tall"></canvas>
+          <p id="compare-revenue-note" class="lab-note"></p>
+        </section>
+
+        <section class="lab-card" id="compare-unserved-panel">
+          <h2>Накопленные необслуженные заказы</h2>
+          <canvas id="unserved-chart" class="lab-chart tall"></canvas>
+          <p id="compare-unserved-note" class="lab-note"></p>
+        </section>
+
+        <section class="lab-card wide" id="compare-wait-panel">
+          <h2>Среднее ожидание подачи, мин</h2>
+          <canvas id="avg-wait-chart" class="lab-chart"></canvas>
+        </section>
+      </div>
 
       <section class="lab-card wide" id="compare-accuracy-panel">
         <h2>Точность тень-моделей</h2>
@@ -264,5 +322,6 @@
   <script src="/static/map.js"></script>
   <script src="/static/charts.js"></script>
   <script src="/static/hud.js"></script>
+  <script src="/static/whatif.js"></script>
 </body>
 </html>
