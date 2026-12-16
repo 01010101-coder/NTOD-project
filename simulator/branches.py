@@ -49,11 +49,14 @@ from pathlib import Path
 
 from common.config import AppConfig, load_config
 from common.timeutil import add_minutes
+from ml.action import ActionPredictor
 from ml.dataset import world_start
 from ml.train import ARTIFACTS_ROOT
-from simulator.engine import Engine, Summary
+from simulator.engine import Engine, Summary, TripWriter
+from simulator.exploration import signal_threshold
 from simulator.live import MinuteRecord
 from simulator.policy import (
+    ActionContour,
     LiveRowSource,
     NetworkPredictor,
     PlanningSignalContour,
@@ -62,7 +65,13 @@ from simulator.policy import (
     ReactiveSignalContour,
     ShadowForecaster,
 )
-from simulator.writers import GUARD_MESSAGE, SqliteTripWriter, print_progress, print_summary
+from simulator.writers import (
+    GUARD_MESSAGE,
+    NullTripWriter,
+    SqliteTripWriter,
+    print_progress,
+    print_summary,
+)
 from storage.db import connect
 from storage.repo import insert_forecasts
 from storage.schema import init_db
@@ -91,7 +100,7 @@ class BranchSpec:
     name: str
     label: str
     price_fn_factory: Callable[[AppConfig], Callable[[int, datetime], float]] | None = None
-    contour_factory: Callable[[AppConfig], ContourPair] | None = None
+    contour_factory: Callable[..., ContourPair] | None = None
 
 
 @dataclass(frozen=True)
@@ -104,23 +113,24 @@ class WorldInfo:
     exists: bool
 
 
-def _reactive_contours(cfg: AppConfig) -> ContourPair:
+def _reactive_contours(cfg: AppConfig, activation: datetime | None = None) -> ContourPair:
     """Фабрика контуров ветки B по каналу: реактивное правило закрытых бакетов.
 
     В канале ``price`` — контур цены, в ``heatmap`` — контур сигнала водителям
     с тем же правилом, в ``both`` — оба независимых контура (design решение 3:
-    у каждого свой ``LiveRowSource``).
+    у каждого свой ``LiveRowSource``). ``activation`` передаётся в оба контура;
+    ``None`` — граница по умолчанию (генерация веток её не задаёт).
     """
 
     step = cfg.engine.agg_step_min
     channel = cfg.policy.channel
     price = (
-        ReactiveContour(cfg, LiveRowSource(agg_step_min=step))
+        ReactiveContour(cfg, LiveRowSource(agg_step_min=step), activation=activation)
         if channel in ("price", "both")
         else None
     )
     signal = (
-        ReactiveSignalContour(cfg, LiveRowSource(agg_step_min=step))
+        ReactiveSignalContour(cfg, LiveRowSource(agg_step_min=step), activation=activation)
         if channel in ("heatmap", "both")
         else None
     )
@@ -152,7 +162,7 @@ def _stair_contours_factory(family: str) -> Callable[[AppConfig], ContourPair]:
     тот же guard, если канал требует сигнал.
     """
 
-    def factory(cfg: AppConfig) -> ContourPair:
+    def factory(cfg: AppConfig, activation: datetime | None = None) -> ContourPair:
         step = cfg.engine.agg_step_min
         channel = cfg.policy.channel
         root = _artifacts_root(cfg)
@@ -160,13 +170,43 @@ def _stair_contours_factory(family: str) -> Callable[[AppConfig], ContourPair]:
         if channel in ("price", "both"):
             source = LiveRowSource(agg_step_min=step)
             predictor = NetworkPredictor(source, cfg, family=family, artifacts_root=root)
-            price = PolicyContour(cfg, predictor, source, model=family)
+            price = PolicyContour(cfg, predictor, source, model=family, activation=activation)
         signal: PolicyContour | None = None
         if channel in ("heatmap", "both"):
-            signal = PlanningSignalContour(cfg, LiveRowSource(agg_step_min=step), family=family)
+            signal = PlanningSignalContour(
+                cfg, LiveRowSource(agg_step_min=step), family=family, activation=activation
+            )
         return price, signal
 
     return factory
+
+
+def _action_contours(cfg: AppConfig, activation: datetime | None = None) -> ContourPair:
+    """Фабрика контуров ветки E: цена — сеть действия, сигнал — планирование MLP.
+
+    Каналы ``price`` и ``both`` поднимают :class:`ActionPredictor` до прогона
+    (нет каталога — ``FileNotFoundError``). Порог сигнала — ``policy.action``,
+    а при ``null`` — порог семейства ``mlp``.
+    """
+
+    step = cfg.engine.agg_step_min
+    channel = cfg.policy.channel
+    root = _artifacts_root(cfg)
+    price: PolicyContour | None = None
+    if channel in ("price", "both"):
+        source = LiveRowSource(agg_step_min=step)
+        predictor = ActionPredictor(source, cfg, artifacts_root=root)
+        price = ActionContour(cfg, predictor, source, activation=activation)
+    signal: PolicyContour | None = None
+    if channel in ("heatmap", "both"):
+        signal = PlanningSignalContour(
+            cfg,
+            LiveRowSource(agg_step_min=step),
+            family="mlp",
+            threshold=signal_threshold(cfg),
+            activation=activation,
+        )
+    return price, signal
 
 
 BRANCHES: dict[str, BranchSpec] = {
@@ -180,6 +220,7 @@ BRANCHES: dict[str, BranchSpec] = {
     "d-lstm": BranchSpec(
         "d-lstm", "ступени по прогнозу LSTM", contour_factory=_stair_contours_factory("lstm")
     ),
+    "e-action": BranchSpec("e-action", "тариф по сети действия", contour_factory=_action_contours),
 }
 
 
@@ -264,6 +305,74 @@ def _write_meta(db: Path, payload: dict) -> Path:
     return path
 
 
+def _contours_for_branch(
+    spec: BranchSpec,
+    cfg: AppConfig,
+    *,
+    activation: datetime | None = None,
+    price_fn: Callable[[int, datetime], float] | None = None,
+) -> tuple[Callable[[int, datetime], float] | None, PolicyContour | None, PolicyContour | None]:
+    """Собрать пару контуров ветки и явную ``price_fn``.
+
+    ``activation`` уходит в фабрику контуров; ``None`` — граница по умолчанию.
+    Явный ``price_fn`` отменяет контур цены, контур сигнала канала сохраняется.
+    """
+
+    price_contour: PolicyContour | None = None
+    signal_contour: PolicyContour | None = None
+    policy = price_fn
+    needs_signal = cfg.policy.channel in ("heatmap", "both")
+    if spec.contour_factory is not None and (price_fn is None or needs_signal):
+        price_contour, signal_contour = spec.contour_factory(cfg, activation)
+    if price_fn is not None:
+        price_contour = None
+    elif price_contour is None and spec.price_fn_factory is not None:
+        policy = spec.price_fn_factory(cfg)
+    return policy, price_contour, signal_contour
+
+
+def _run_engine_with_contours(
+    cfg: AppConfig,
+    *,
+    seed: int | None,
+    days: int,
+    writer: TripWriter,
+    policy: Callable[[int, datetime], float] | None,
+    price_contour: PolicyContour | None,
+    signal_contour: PolicyContour | None,
+    shadow_caster: ShadowForecaster | None = None,
+    cost: _TestWindowCostObserver | None = None,
+    progress: Callable[..., None] | None = None,
+) -> Summary:
+    """Движок + bind контуров + run с наблюдателями — общая часть генерации ветки."""
+
+    engine = Engine(
+        cfg,
+        seed=seed,
+        price_fn=policy if price_contour is None else price_contour.price,
+        driver_signal_fn=None if signal_contour is None else signal_contour.price,
+    )
+    for contour in (price_contour, signal_contour):
+        if contour is not None:
+            contour.bind(engine)
+    return engine.run(
+        days,
+        writer,
+        progress=progress,
+        on_minute=_chain(
+            cost.on_minute if cost is not None else None,
+            price_contour.on_minute if price_contour is not None else None,
+            signal_contour.on_minute if signal_contour is not None else None,
+            shadow_caster.on_minute if shadow_caster is not None else None,
+        ),
+        on_metrics_row=_chain(
+            price_contour.on_metrics_row if price_contour is not None else None,
+            signal_contour.on_metrics_row if signal_contour is not None else None,
+            shadow_caster.on_metrics_row if shadow_caster is not None else None,
+        ),
+    )
+
+
 def generate_branch(
     name: str,
     cfg: AppConfig,
@@ -321,19 +430,11 @@ def generate_branch(
         print(GUARD_MESSAGE, file=sys.stderr)
         return None
 
-    price_contour: PolicyContour | None = None
-    signal_contour: PolicyContour | None = None
-    policy = price_fn
     # Контуры строятся до прогона: NetworkPredictor/PlanningPredictor поднимают
     # FileNotFoundError, если каталогов артефактов нет (guard). Явный price_fn
     # отменяет только контур цены; контур сигнала канала нужен и при нём.
-    needs_signal = cfg.policy.channel in ("heatmap", "both")
-    if spec.contour_factory is not None and (price_fn is None or needs_signal):
-        price_contour, signal_contour = spec.contour_factory(cfg)
-    if price_fn is not None:
-        price_contour = None
-    elif price_contour is None and spec.price_fn_factory is not None:
-        policy = spec.price_fn_factory(cfg)
+    # Границу активации generate_branch не передаёт — прежнее окно train_days+1.
+    policy, price_contour, signal_contour = _contours_for_branch(spec, cfg, price_fn=price_fn)
 
     shadow_caster: ShadowForecaster | None = None
     if shadow:
@@ -343,31 +444,17 @@ def generate_branch(
             cfg, artifacts_root=_artifacts_root(cfg), flush=partial(insert_forecasts, conn)
         )
     cost = _TestWindowCostObserver(cfg) if cfg.drivers.callout.enabled else None
-    engine = Engine(
+    summary = _run_engine_with_contours(
         cfg,
         seed=seed,
-        price_fn=policy if price_contour is None else price_contour.price,
-        driver_signal_fn=None if signal_contour is None else signal_contour.price,
-    )
-    # Поздняя привязка: доступ к тарифу мира у каждого контура (design решение 5).
-    for contour in (price_contour, signal_contour):
-        if contour is not None:
-            contour.bind(engine)
-    summary = engine.run(
-        days,
-        SqliteTripWriter(conn),
+        days=days,
+        writer=SqliteTripWriter(conn),
+        policy=policy,
+        price_contour=price_contour,
+        signal_contour=signal_contour,
+        shadow_caster=shadow_caster,
+        cost=cost,
         progress=print_progress,
-        on_minute=_chain(
-            cost.on_minute if cost is not None else None,
-            price_contour.on_minute if price_contour is not None else None,
-            signal_contour.on_minute if signal_contour is not None else None,
-            shadow_caster.on_minute if shadow_caster is not None else None,
-        ),
-        on_metrics_row=_chain(
-            price_contour.on_metrics_row if price_contour is not None else None,
-            signal_contour.on_metrics_row if signal_contour is not None else None,
-            shadow_caster.on_metrics_row if shadow_caster is not None else None,
-        ),
     )
     print_summary(
         summary,
@@ -398,6 +485,38 @@ def generate_branch(
         },
     )
     return summary
+
+
+def run_branch_live(
+    name: str,
+    cfg: AppConfig,
+    *,
+    days: int,
+    activation: datetime,
+) -> dict:
+    """Калибровочный прогон ветки без диска и без тени: доли срабатываний контуров.
+
+    Фабрика контуров получает явную ``activation``; writer — :class:`NullTripWriter`.
+    Файлы мира и ``meta.json`` не создаются. Неизвестное имя — ``ValueError``.
+    """
+
+    spec = BRANCHES.get(name)
+    if spec is None:
+        raise ValueError(f"неизвестная ветка {name!r}; реестр веток: {', '.join(sorted(BRANCHES))}")
+    policy, price_contour, signal_contour = _contours_for_branch(spec, cfg, activation=activation)
+    _run_engine_with_contours(
+        cfg,
+        seed=None,
+        days=days,
+        writer=NullTripWriter(),
+        policy=policy,
+        price_contour=price_contour,
+        signal_contour=signal_contour,
+    )
+    return {
+        "price_fire_rate": None if price_contour is None else price_contour.fire_rate,
+        "signal_fire_rate": None if signal_contour is None else signal_contour.fire_rate,
+    }
 
 
 def generate_worlds(

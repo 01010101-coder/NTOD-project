@@ -14,15 +14,18 @@ import pytest
 from pydantic import ValidationError
 
 from common.config import (
+    ActionCfg,
     AppCfg,
     AppConfig,
     CalloutCfg,
     DispatchCfg,
     DriversCfg,
     EngineCfg,
+    LiveCalibrationCfg,
     MlCfg,
     OnlineShareCfg,
     PlanningCfg,
+    PolicyActionCfg,
     PolicyCfg,
     PolicyStairCfg,
     RepositionCfg,
@@ -787,6 +790,118 @@ def test_policy_channel_and_signal_reference_config_equals_defaults() -> None:
     cfg = load_config(REFERENCE_CONFIG)
     assert cfg.policy.channel == "price"
     assert cfg.policy.signal == SignalCfg()
+
+
+# --- Живая калибровка policy.live_calibration (change policy-live-calibration)
+
+
+def test_live_calibration_defaults(tmp_path: Path) -> None:
+    """Конфиг без подсекции грузится с дефолтами (сценарий спеки)."""
+
+    assert AppConfig().policy.live_calibration == LiveCalibrationCfg(
+        target="reactive",
+        tolerance=0.01,
+        max_iter=8,
+        max_rounds=2,
+        window_days=None,
+    )
+    path = tmp_path / "config.yaml"
+    path.write_text("policy:\n  horizon_min: 15\n", encoding="utf-8")
+    loaded = load_config(path)
+    assert loaded.policy.live_calibration.target == "reactive"
+    assert loaded.policy.live_calibration.tolerance == 0.01
+    assert loaded.policy.live_calibration.max_iter == 8
+    assert loaded.policy.live_calibration.max_rounds == 2
+    assert loaded.policy.live_calibration.window_days is None
+
+
+def test_live_calibration_numeric_target() -> None:
+    """YAML ``target: 0.12`` загружается как числовая цель обоих каналов."""
+
+    cfg = AppConfig.model_validate({"policy": {"live_calibration": {"target": 0.12}}})
+    assert cfg.policy.live_calibration.target == pytest.approx(0.12)
+
+
+@pytest.mark.parametrize(
+    ("payload", "key_path"),
+    [
+        ({"target": "oracle"}, "policy.live_calibration.target"),
+        ({"target": 1.5}, "policy.live_calibration.target"),
+        ({"window_days": 0}, "policy.live_calibration.window_days"),
+        ({"window_days": 30}, "policy.live_calibration.window_days"),
+    ],
+)
+def test_live_calibration_invalid_rejected(payload: dict, key_path: str) -> None:
+    """Неверная цель и окно отклоняются с путём до ключа (сценарий спеки)."""
+
+    with pytest.raises(ValidationError) as excinfo:
+        AppConfig.model_validate({"policy": {"live_calibration": payload}})
+    assert key_path in str(excinfo.value)
+
+
+def test_live_calibration_window_ge_train_days_rejected() -> None:
+    """``window_days >= ml.train_days`` отклоняется с путём до ключа."""
+
+    with pytest.raises(ValidationError) as excinfo:
+        AppConfig.model_validate(
+            {"ml": {"train_days": 4}, "policy": {"live_calibration": {"window_days": 4}}}
+        )
+    assert "policy.live_calibration.window_days" in str(excinfo.value)
+
+
+def test_action_sections_default_without_subsections() -> None:
+    """Конфиг без ``ml.action`` и ``policy.action`` грузится дефолтами спеки."""
+
+    cfg = AppConfig()
+    assert cfg.ml.action == ActionCfg()
+    assert cfg.ml.action.hold_min == 30
+    assert cfg.ml.action.mults == [1.0, 1.15, 1.30, 1.50]
+    assert cfg.ml.action.explore.coverage == pytest.approx(0.18)
+    assert cfg.ml.action.explore.duration_min == [15, 60]
+    assert cfg.ml.action.explore.base == "none"
+    assert cfg.policy.action == PolicyActionCfg(cost=0.3, signal_threshold=None)
+
+
+@pytest.mark.parametrize(
+    ("payload", "key_path"),
+    [
+        (
+            {"ml": {"action": {"explore": {"probs": [0.5, 0.25, 0.25]}}}},
+            "ml.action.explore.probs",
+        ),
+        ({"ml": {"action": {"mults": [1.15, 1.30, 1.50]}}}, "ml.action.mults"),
+        ({"ml": {"action": {"hold_min": 7}}}, "ml.action.hold_min"),
+        ({"policy": {"action": {"cost": -0.1}}}, "policy.action.cost"),
+    ],
+)
+def test_action_sections_invalid_rejected(payload: dict, key_path: str) -> None:
+    """Спека: probs не той длины, mults без 1.0, hold_min не кратен 5, cost < 0."""
+
+    with pytest.raises(ValidationError) as excinfo:
+        AppConfig.model_validate(payload)
+    assert key_path in str(excinfo.value)
+
+
+def test_action_reference_and_final_configs_load() -> None:
+    """Эталонный и финальный конфиги грузятся; у финального своя БД эпохи."""
+
+    reference = load_config(REFERENCE_CONFIG)
+    final = load_config(REFERENCE_CONFIG.parent / "config.final.yaml")
+    assert reference.ml.action == ActionCfg()
+    assert reference.policy.action == PolicyActionCfg()
+    assert final.ml.action.db == "data/final/action_epoch.db"
+    assert final.policy.action.cost == pytest.approx(0.182)
+    assert final.policy.action.signal_threshold == pytest.approx(0.848)
+
+
+def test_live_calibration_reference_and_final_configs_load() -> None:
+    """Оба конфига репозитория грузятся: эталон — дефолты, финал — окно 7 суток."""
+
+    reference = load_config(REFERENCE_CONFIG)
+    assert reference.policy.live_calibration == LiveCalibrationCfg()
+    final = load_config(REFERENCE_CONFIG.parent / "config.final.yaml")
+    assert final.policy.live_calibration.window_days == 7
+    assert final.policy.live_calibration.target == "reactive"
 
 
 # --- Корень артефактов ml.artifacts_root (change world-final-config) ---------

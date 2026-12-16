@@ -697,7 +697,7 @@ def _micro_cfg(planning_root: Path) -> AppConfig:
                 "zones": MICRO_ZONES,
                 "roads": [{"from_zone": 0, "to_zone": 1, "minutes": 30.0}],
             },
-            "population": {"scale": 50.0},
+            "population": {"scale": 2.0},
             "drivers": {"count": 4, "wait_limit_min": 6},
             "weather": {
                 "rain_day_chance": 0.0,

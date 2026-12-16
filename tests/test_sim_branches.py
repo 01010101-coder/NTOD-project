@@ -16,6 +16,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -23,9 +24,13 @@ import pytest
 import yaml
 
 from common.config import AppConfig, PlanningCfg, load_config
-from simulator.branches import BRANCHES, generate_branch
+from common.timeutil import add_minutes
+from ml.dataset import world_start
+from simulator.branches import BRANCHES, generate_branch, run_branch_live
 from simulator.engine import Engine
+from simulator.writers import NullTripWriter, SqliteTripWriter
 from storage.csv_export import export_table
+from storage.db import connect
 from storage.schema import init_db
 
 REFERENCE_CONFIG = Path(__file__).resolve().parents[1] / "config.yaml"
@@ -381,7 +386,7 @@ def _policy_world_config() -> AppConfig:
                 ],
                 "roads": [{"from_zone": 0, "to_zone": 1, "minutes": 30.0}],
             },
-            "population": {"scale": 50.0},
+            "population": {"scale": 2.0},
             "drivers": {"count": 4, "wait_limit_min": 6},
             "weather": {
                 "rain_day_chance": 0.0,
@@ -399,7 +404,7 @@ def test_registry_contains_policy_branches():
 
     assert BRANCHES["a-base"].price_fn_factory is None
     assert BRANCHES["a-base"].contour_factory is None
-    for name in ("b-reactive", "c-mlp", "d-lstm"):
+    for name in ("b-reactive", "c-mlp", "d-lstm", "e-action"):
         assert BRANCHES[name].contour_factory is not None
         assert BRANCHES[name].price_fn_factory is None
 
@@ -540,7 +545,7 @@ def _heatmap_world_config(*, train_days: int = 1, test_days: int = 1) -> AppConf
                 ],
                 "roads": [{"from_zone": 0, "to_zone": 1, "minutes": 30.0}],
             },
-            "population": {"scale": 50.0},
+            "population": {"scale": 2.0},
             "drivers": {
                 "count": 4,
                 "wait_limit_min": 6,
@@ -760,3 +765,36 @@ def test_test_window_cost_observer_counts_window_only():
         )
     assert observer.minutes == sum(part)
     assert observer.callouts == 3  # один выход трёх подработчиков (0→3)
+
+
+def test_null_trip_writer_same_summary(tmp_path: Path) -> None:
+    """``Engine.run`` на 1 сутках с ``NullTripWriter`` даёт ту же ``Summary``, что SQLite."""
+
+    cfg = _policy_world_config()
+    conn = connect(str(tmp_path / "a.db"))
+    init_db(conn)
+    sqlite_summary = Engine(cfg, seed=SEED).run(1, SqliteTripWriter(conn))
+    null_summary = Engine(cfg, seed=SEED).run(1, NullTripWriter())
+    assert replace(null_summary, wall_sec=0.0) == replace(sqlite_summary, wall_sec=0.0)
+
+
+def test_run_branch_live_matches_generate_branch_fire_rate(tmp_path: Path) -> None:
+    """Живой прогон B: та же доля, что ``meta.json`` ветки, файлов в ``tmp_path`` нет."""
+
+    cfg = _policy_world_config()
+    db = tmp_path / "b-reactive.db"
+    # run_branch_live берёт seed из конфига — тот же мир здесь (не модульный SEED).
+    generate_branch("b-reactive", cfg, seed=cfg.seed, days=2, db_path=str(db), shadow=False)
+    meta = json.loads((tmp_path / "b-reactive.meta.json").read_text(encoding="utf-8"))
+    before = {path.name for path in tmp_path.iterdir()}
+
+    activation = add_minutes(world_start(cfg), cfg.ml.train_days * 1440)
+    rates = run_branch_live("b-reactive", cfg, days=2, activation=activation)
+
+    created = {
+        name
+        for name in {path.name for path in tmp_path.iterdir()} - before
+        if not name.endswith(("-wal", "-shm"))
+    }
+    assert created == set()
+    assert rates["price_fire_rate"] == pytest.approx(meta["price_fire_rate"])

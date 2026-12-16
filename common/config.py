@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class _CfgBase(BaseModel):
@@ -503,6 +503,127 @@ class PlanningCfg(_CfgBase):
         return value
 
 
+def _default_action_mults() -> list[float]:
+    """Ступени тарифа сети действия: ×1.0 первой, дальше строго по возрастанию."""
+
+    return [1.0, 1.15, 1.30, 1.50]
+
+
+def _default_explore_probs() -> list[float]:
+    """Равные вероятности ступеней в эпизоде исследования."""
+
+    return [0.25, 0.25, 0.25, 0.25]
+
+
+def _default_explore_duration() -> list[int]:
+    """Длительность эпизода, минуты: отрезок [min, max]."""
+
+    return [15, 60]
+
+
+class ActionExploreCfg(_CfgBase):
+    """Розыгрыш эпизодов тарифа в эпохе исследования (change ``ml-action-model``).
+
+    ``coverage`` — ожидаемая доля бакет-зон в эпизодах; ``duration_min`` —
+    отрезок длины эпизода; ``probs`` — вероятности ступеней ``mults``;
+    ``base`` — тариф вне эпизодов: ``none`` (тариф мира) или ``reactive``.
+    Кратность длительности шагу агрегации проверяется на ``AppConfig``.
+    """
+
+    coverage: float = 0.18
+    duration_min: list[int] = Field(default_factory=_default_explore_duration)
+    probs: list[float] = Field(default_factory=_default_explore_probs)
+    base: Literal["none", "reactive"] = "none"
+
+    @field_validator("coverage")
+    @classmethod
+    def _check_coverage(cls, value: float) -> float:
+        """Доля эпизодов лежит в открытом интервале (0, 0.5)."""
+
+        if not 0.0 < value < 0.5:
+            raise ValueError(f"ml.action.explore.coverage должен быть в (0, 0.5), получено {value}")
+        return value
+
+    @field_validator("duration_min")
+    @classmethod
+    def _check_duration(cls, value: list[int]) -> list[int]:
+        """Отрезок длины: два целых, 0 < min ≤ max. Кратность шагу — на ``AppConfig``."""
+
+        if len(value) != 2 or value[0] <= 0 or value[0] > value[1]:
+            raise ValueError(
+                f"ml.action.explore.duration_min обязан быть парой 0 < min ≤ max, получено {value}"
+            )
+        return value
+
+    @field_validator("probs")
+    @classmethod
+    def _check_probs(cls, value: list[float]) -> list[float]:
+        """Вероятности неотрицательны и суммируются в 1; длина сверяется с ``mults``."""
+
+        if any(item < 0.0 for item in value):
+            raise ValueError(f"ml.action.explore.probs: отрицательная вероятность в {value}")
+        if abs(sum(value) - 1.0) > 1e-9:
+            raise ValueError(f"ml.action.explore.probs обязаны суммироваться в 1, получено {value}")
+        return value
+
+
+class ActionCfg(_CfgBase):
+    """Сеть действия и эпоха исследования (change ``ml-action-model``).
+
+    ``db`` — БД эпохи; ``hold_min`` — горизонт удержания тарифа и длина цели;
+    ``mults`` — ступени, первая 1.0; ``explore`` — розыгрыш эпизодов. Кратность
+    ``hold_min`` шагу агрегации и потолок ступеней — на ``AppConfig``.
+    """
+
+    db: str = "data/action_epoch.db"
+    hold_min: int = 30
+    mults: list[float] = Field(default_factory=_default_action_mults)
+    explore: ActionExploreCfg = Field(default_factory=ActionExploreCfg)
+
+    @field_validator("db")
+    @classmethod
+    def _check_db(cls, value: str) -> str:
+        """Путь эпохи исследования не может быть пустым."""
+
+        if not value.strip():
+            raise ValueError("ml.action.db не может быть пустым путём")
+        return value
+
+    @field_validator("hold_min")
+    @classmethod
+    def _check_hold(cls, value: int) -> int:
+        """Удержание положительно; кратность ``engine.agg_step_min`` — на ``AppConfig``."""
+
+        if value <= 0:
+            raise ValueError(f"ml.action.hold_min обязан быть > 0, получено {value}")
+        return value
+
+    @field_validator("mults")
+    @classmethod
+    def _check_mults(cls, value: list[float]) -> list[float]:
+        """Первая ступень 1.0, дальше строгое возрастание. Потолок — на ``AppConfig``."""
+
+        if not value or abs(value[0] - 1.0) > 1e-9:
+            raise ValueError(f"ml.action.mults обязан начинаться с 1.0, получено {value}")
+        previous = value[0]
+        for item in value[1:]:
+            if item <= previous:
+                raise ValueError(f"ml.action.mults обязан строго возрастать, получено {value}")
+            previous = item
+        return value
+
+    @model_validator(mode="after")
+    def _check_probs_match_mults(self) -> "ActionCfg":
+        """Длина ``explore.probs`` равна числу ступеней."""
+
+        if len(self.explore.probs) != len(self.mults):
+            raise ValueError(
+                "ml.action.explore.probs: длина обязана равняться ml.action.mults,"
+                f" получено {len(self.explore.probs)} при {len(self.mults)} ступенях"
+            )
+        return self
+
+
 class MlCfg(_CfgBase):
     """Машинное обучение (change ``m3-dataset``): эпоха данных и гиперпараметры.
 
@@ -547,6 +668,7 @@ class MlCfg(_CfgBase):
     seed: int = 42  # отдельный от мира seed обучения
     deficit_label: Literal["legacy", "harm"] = "legacy"  # правило метки ML-контура
     planning: PlanningCfg = Field(default_factory=PlanningCfg)
+    action: ActionCfg = Field(default_factory=ActionCfg)
 
 
 # Стартовые числа политики — приложение А плана M5+M6 (docs/plan-m5-m6-policy.md);
@@ -652,6 +774,90 @@ class SignalCfg(_CfgBase):
         return value
 
 
+class LiveCalibrationCfg(_CfgBase):
+    """Живая калибровка бюджета вмешательства (change ``policy-live-calibration``).
+
+    ``target`` — ``reactive`` (цель = живая доля ветки B на том же окне) или
+    число в (0, 1) на оба канала; ``window_days`` — длина окна, оканчивающегося
+    последним днём ``ml.train_days`` (``null`` = ``ml.val_days``). Верхняя
+    граница окна против ``ml.train_days`` проверяется на ``AppConfig``.
+    """
+
+    target: str | float = "reactive"
+    tolerance: float = 0.01
+    max_iter: int = Field(default=8, ge=1)
+    max_rounds: int = Field(default=2, ge=1)
+    window_days: int | None = None
+
+    @field_validator("target")
+    @classmethod
+    def _check_target(cls, value: object) -> str | float:
+        """Цель — литерал ``reactive`` или доля срабатываний в открытом (0, 1)."""
+
+        if value == "reactive":
+            return "reactive"
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("target должен быть 'reactive' или числом в интервале (0, 1)")
+        if not 0.0 < float(value) < 1.0:
+            raise ValueError(f"target должен быть в интервале (0, 1), получено {value}")
+        return float(value)
+
+    @field_validator("tolerance")
+    @classmethod
+    def _check_tolerance(cls, value: float) -> float:
+        """Допуск доли срабатываний лежит в открытом интервале (0, 0.5)."""
+
+        if not 0.0 < value < 0.5:
+            raise ValueError(f"tolerance должен быть в интервале (0, 0.5), получено {value}")
+        return value
+
+    @field_validator("window_days")
+    @classmethod
+    def _check_window_days(cls, value: int | None) -> int | None:
+        """Длина окна — ``null`` или целое ≥ 1; верхняя граница — на ``AppConfig``."""
+
+        if value is None:
+            return None
+        if value < 1:
+            raise ValueError(f"window_days должен быть >= 1 или null, получено {value}")
+        return value
+
+
+class PolicyActionCfg(_CfgBase):
+    """Ручки ветки сети действия (change ``ml-action-model``).
+
+    ``cost`` — цена одного отпугнутого заказа в единицах необслуженных;
+    ``signal_threshold`` — порог сигнала ветки E, ``null`` значит порог
+    семейства ``mlp`` из ``policy.signal.threshold``.
+    """
+
+    cost: float = 0.3
+    signal_threshold: float | None = None
+
+    @field_validator("cost")
+    @classmethod
+    def _check_cost(cls, value: float) -> float:
+        """Цена отпугнутого пассажира лежит в отрезке [0, 5]."""
+
+        if not 0.0 <= value <= 5.0:
+            raise ValueError(f"policy.action.cost должен лежать в [0, 5], получено {value}")
+        return value
+
+    @field_validator("signal_threshold")
+    @classmethod
+    def _check_signal_threshold(cls, value: float | None) -> float | None:
+        """Порог сигнала — ``null`` или число в [0, 1]."""
+
+        if value is None:
+            return None
+        if not 0.0 <= value <= 1.0:
+            raise ValueError(
+                f"policy.action.signal_threshold должен лежать в [0, 1] или быть null,"
+                f" получено {value}"
+            )
+        return value
+
+
 class PolicyCfg(_CfgBase):
     """Политика (changes ``m6-policy``, ``policy-driver-signal``): цена и сигнал.
 
@@ -662,6 +868,8 @@ class PolicyCfg(_CfgBase):
     ``channel`` — рычаг политики: ``price`` (дефолт, как до change'а
     ``policy-driver-signal``), ``heatmap`` (политика ставит только сигнал
     водителям) и ``both`` (цена и сигнал); ``signal`` — параметры сигнала.
+    ``live_calibration`` — живой подбор δ и порога (change
+    ``policy-live-calibration``); конфиг без подсекции грузится с дефолтами.
     """
 
     horizon_min: int = 15
@@ -673,6 +881,8 @@ class PolicyCfg(_CfgBase):
     worlds_dir: str = "data/worlds"
     channel: Literal["price", "heatmap", "both"] = "price"
     signal: SignalCfg = Field(default_factory=SignalCfg)
+    live_calibration: LiveCalibrationCfg = Field(default_factory=LiveCalibrationCfg)
+    action: PolicyActionCfg = Field(default_factory=PolicyActionCfg)
 
     @field_validator("stairs")
     @classmethod
@@ -709,6 +919,45 @@ class AppConfig(_CfgBase):
     app: AppCfg = Field(default_factory=AppCfg)
     ml: MlCfg = Field(default_factory=MlCfg)
     policy: PolicyCfg = Field(default_factory=PolicyCfg)
+
+    @model_validator(mode="after")
+    def _check_live_window_vs_train(self) -> "AppConfig":
+        """``policy.live_calibration.window_days`` не длиннее ``ml.train_days − 1``."""
+
+        window = self.policy.live_calibration.window_days
+        limit = self.ml.train_days - 1
+        if window is not None and window > limit:
+            raise ValueError(
+                "policy.live_calibration.window_days должен быть <= "
+                f"ml.train_days - 1 ({limit}), получено {window}"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_action_against_engine(self) -> "AppConfig":
+        """Удержание, длина эпизода и ступени согласованы с шагом мира и потолком цены."""
+
+        step = self.engine.agg_step_min
+        action = self.ml.action
+        if action.hold_min % step != 0:
+            raise ValueError(
+                "ml.action.hold_min обязан быть кратен engine.agg_step_min"
+                f" ({step}), получено {action.hold_min}"
+            )
+        low, high = action.explore.duration_min
+        if low % step != 0 or high % step != 0:
+            raise ValueError(
+                "ml.action.explore.duration_min обязан быть кратен engine.agg_step_min"
+                f" ({step}), получено {[low, high]}"
+            )
+        cap = self.policy.total_cap
+        for mult in action.mults:
+            if mult > cap:
+                raise ValueError(
+                    "ml.action.mults: ступень не может превышать policy.total_cap"
+                    f" ({cap}), получено {mult}"
+                )
+        return self
 
 
 def load_config(path: str | Path) -> AppConfig:

@@ -32,6 +32,21 @@ def from_iso(value: str) -> datetime:
     числа без ведущих нулей (``2026-3-1 9:05:00``) тоже разбираются;
     канонический вид текста всегда даёт :func:`to_iso`.
     """
+    # Быстрый путь для канонического текста: fromisoformat на порядок дешевле
+    # strptime (горячая точка записи trips). Позиции разделителей проверяются
+    # явно, чтобы не принять «T», дату без времени или смещение таймзоны.
+    if (
+        len(value) == 19
+        and value[4] == "-"
+        and value[7] == "-"
+        and value[10] == " "
+        and value[13] == ":"
+        and value[16] == ":"
+    ):
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:
+            pass  # сообщение об ошибке формирует strptime ниже
     try:
         return datetime.strptime(value, ISO_FORMAT)
     except ValueError as exc:
@@ -49,7 +64,9 @@ def add_minutes(dt: datetime, n: int) -> datetime:
     обрабатывает арифметика ``datetime``.
     """
     shifted = dt + timedelta(minutes=n)
-    return shifted.replace(second=0, microsecond=0)
+    if shifted.second or shifted.microsecond:
+        return shifted.replace(second=0, microsecond=0)
+    return shifted
 
 
 def bucket5(ts: datetime) -> datetime:

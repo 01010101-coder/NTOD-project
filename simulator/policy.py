@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     from simulator.engine import Engine
 
 __all__ = [
+    "ActionContour",
     "LiveRowSource",
     "NetworkPredictor",
     "PlanningSignalContour",
@@ -76,6 +77,7 @@ __all__ = [
     "ReactiveContour",
     "ReactiveSignalContour",
     "ShadowForecaster",
+    "choose_multiplier",
     "compose_tariff",
     "has_deficit",
     "effective_prob",
@@ -405,6 +407,7 @@ class PolicyContour:
         source: LiveRowSource,
         *,
         model: str = "",
+        activation: datetime | None = None,
     ) -> None:
         """Собрать контур: прогнозист, источник истории, δ-сдвиг семейства ``model``.
 
@@ -412,7 +415,8 @@ class PolicyContour:
         для стаб-моделей и реактивной ветки сдвиг пуст — 0.0. ``None``-прогнозист
         допустим только контурам, переопределяющим :meth:`_multiplier`
         (:class:`ReactiveContour`) — базовый расчёт ступеней без него не имеет
-        смысла.
+        смысла. ``activation=None`` — прежняя граница ``train_days + 1``;
+        явная дата — первый бакет окна, с которого считается ``fire_slots``.
         """
 
         self._predictor = predictor
@@ -421,7 +425,10 @@ class PolicyContour:
         self._total_cap = cfg.policy.total_cap
         self._shift = model_shift(model, cfg.policy.shift)
         self._step = cfg.engine.agg_step_min
-        self._activation = add_minutes(world_start(cfg), cfg.ml.train_days * 1440)
+        if activation is None:
+            self._activation = add_minutes(world_start(cfg), cfg.ml.train_days * 1440)
+        else:
+            self._activation = activation
         self._world_tariff: Any = None  # bind() до первого вызова price
         self._cache: dict[tuple[int, int], float] = {}  # (зона, бакет) → множитель
         self._fire_count = 0
@@ -515,10 +522,12 @@ class ReactiveContour(PolicyContour):
     :class:`PolicyContour`; «срабатыванием» считается множитель > 1.00.
     """
 
-    def __init__(self, cfg: AppConfig, source: LiveRowSource) -> None:
+    def __init__(
+        self, cfg: AppConfig, source: LiveRowSource, *, activation: datetime | None = None
+    ) -> None:
         """Собрать контур без прогнозиста: правило читает метрики источника."""
 
-        super().__init__(cfg, None, source)
+        super().__init__(cfg, None, source, activation=activation)
         self._reactive_mult = cfg.policy.reactive_mult
 
     def _multiplier(self, zone_id: int, ts: datetime) -> float:
@@ -549,10 +558,12 @@ class ReactiveSignalContour(PolicyContour):
     срабатываний — общие с :class:`PolicyContour`.
     """
 
-    def __init__(self, cfg: AppConfig, source: LiveRowSource) -> None:
+    def __init__(
+        self, cfg: AppConfig, source: LiveRowSource, *, activation: datetime | None = None
+    ) -> None:
         """Собрать контур без прогнозиста: правило читает метрики источника."""
 
-        super().__init__(cfg, None, source)
+        super().__init__(cfg, None, source, activation=activation)
         self._reactive_mult = cfg.policy.signal.mult
 
     def _multiplier(self, zone_id: int, ts: datetime) -> float:
@@ -592,11 +603,16 @@ class PlanningSignalContour(PolicyContour):
         *,
         family: str,
         artifacts_root: str | Path | None = None,
+        activation: datetime | None = None,
+        threshold: float | None = None,
     ) -> None:
         """Поднять сеть семейства ``family`` и запомнить порог его сигнала.
 
         ``artifacts_root=None`` — корень ``ml.planning.artifacts_root`` конфига
         (как у CLI планирования); явный корень нужен тестам и ноутбукам.
+        ``activation`` — как у :class:`PolicyContour`. ``threshold`` подменяет
+        порог семейства (ветка E и эпоха исследования); ``None`` — порог из
+        ``policy.signal.threshold``.
         """
 
         predictor = PlanningPredictor(
@@ -606,15 +622,15 @@ class PlanningSignalContour(PolicyContour):
             horizon_min=cfg.policy.signal.horizon_min,
             artifacts_root=artifacts_root,
         )
-        super().__init__(cfg, predictor, source)
+        super().__init__(cfg, predictor, source, activation=activation)
         thresholds = cfg.policy.signal.threshold
-        if family not in thresholds:
+        if threshold is None and family not in thresholds:
             raise ValueError(
                 f"policy.signal.threshold не содержит порога семейства {family!r}:"
                 f" заданы {sorted(thresholds)}"
             )
         self._family = family
-        self._threshold = thresholds[family]
+        self._threshold = thresholds[family] if threshold is None else threshold
         self._signal_mult = cfg.policy.signal.mult
 
     def _multiplier(self, zone_id: int, ts: datetime) -> float:
@@ -624,6 +640,83 @@ class PlanningSignalContour(PolicyContour):
         if p is None:
             return 1.0
         return self._signal_mult if p >= self._threshold else 1.0
+
+
+def _forecast_pair(
+    forecast: Mapping[float, tuple[float, float]], mult: float
+) -> tuple[float, float]:
+    """Пара ``(harm, requests)`` ступени ``mult`` с допуском 1e-6 по ключу."""
+
+    for key, value in forecast.items():
+        if abs(float(key) - mult) <= 1e-6:
+            return value
+    raise KeyError(mult)
+
+
+def choose_multiplier(
+    forecast: Mapping[float, tuple[float, float]], mults: Sequence[float], cost: float
+) -> float:
+    """Ступень ``argmin J``, при равенстве — меньшая.
+
+    ``J(m) = harm(m) + cost · (requests(1) − requests(m))``.
+    """
+
+    base_requests = _forecast_pair(forecast, 1.0)[1]
+    best_mult = mults[0]
+    best_score: float | None = None
+    for mult in mults:
+        harm, requests = _forecast_pair(forecast, mult)
+        score = harm + cost * (base_requests - requests)
+        if best_score is None or score < best_score - 1e-9:
+            best_score = score
+            best_mult = mult
+    return best_mult
+
+
+class ActionContour(PolicyContour):
+    """Контур цены сети действия: argmin J и удержание выбранной надбавки.
+
+    Пока с момента выбора надбавки не прошло ``ml.action.hold_min`` минут,
+    контур возвращает её без вызова прогнозиста. Ступень 1.0 пересматривается
+    на каждом бакете. Нет прогноза (прогрев) — тариф мира.
+    """
+
+    def __init__(
+        self,
+        cfg: AppConfig,
+        predictor,
+        source: LiveRowSource,
+        *,
+        activation: datetime | None = None,
+    ) -> None:
+        """Запомнить прогнозист, ручку ``cost`` и длину удержания в бакетах."""
+
+        super().__init__(cfg, None, source, activation=activation)
+        self._action_predictor = predictor
+        self._mults = list(cfg.ml.action.mults)
+        self._cost = cfg.policy.action.cost
+        self._hold_buckets = cfg.ml.action.hold_min // self._step
+        self._hold_until: dict[int, int] = {}
+        self._held_mult: dict[int, float] = {}
+
+    def _multiplier(self, zone_id: int, ts: datetime) -> float:
+        """Множитель бакета решения: удержание, иначе argmin J."""
+
+        decision = bucket_index(ts, self._step) + 1
+        until = self._hold_until.get(zone_id)
+        if until is not None and decision < until:
+            return self._held_mult[zone_id]
+        forecast = self._action_predictor.predict(zone_id, ts)
+        if forecast is None:
+            self._hold_until.pop(zone_id, None)
+            return 1.0
+        chosen = choose_multiplier(forecast, self._mults, self._cost)
+        if chosen > 1.0 + 1e-9:
+            self._hold_until[zone_id] = decision + self._hold_buckets
+            self._held_mult[zone_id] = chosen
+        else:
+            self._hold_until.pop(zone_id, None)
+        return chosen
 
 
 class ShadowForecaster:

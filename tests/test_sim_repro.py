@@ -24,8 +24,8 @@ SEED = 42
 PREFIX_ROWS = 100  # длина сравниваемого префикса trips у другого seed
 
 
-def _run_to_db(tmp_path: Path, seed: int, db_name: str):
-    """Полный прогон ``DAYS`` суток с ``seed`` в файловую БД через sqlite-writer."""
+def _run_to_db(tmp_path: Path, seed: int, db_name: str, days: int = DAYS):
+    """Прогон ``days`` суток (умолчание ``DAYS``) с ``seed`` в файловую БД через sqlite-writer."""
 
     from storage.db import connect
     from storage.schema import init_db
@@ -33,7 +33,7 @@ def _run_to_db(tmp_path: Path, seed: int, db_name: str):
     cfg = load_config(REFERENCE_CONFIG)
     conn = connect(str(tmp_path / db_name))
     init_db(conn)
-    summary = Engine(cfg, seed=seed).run(DAYS, SqliteTripWriter(conn))
+    summary = Engine(cfg, seed=seed).run(days, SqliteTripWriter(conn))
     return conn, summary
 
 
@@ -61,8 +61,8 @@ def test_reproducibility(tmp_path):
 def test_different_seed_differs(tmp_path):
     """Другой seed даёт другую историю: префикс trips по trip_id не идентичен."""
 
-    conn_a, _summary_a = _run_to_db(tmp_path, SEED, "a.db")
-    conn_c, _summary_c = _run_to_db(tmp_path, 43, "c.db")
+    conn_a, _summary_a = _run_to_db(tmp_path, SEED, "a.db", days=1)  # префиксу хватит суток
+    conn_c, _summary_c = _run_to_db(tmp_path, 43, "c.db", days=1)
 
     trips_a = [
         tuple(row)

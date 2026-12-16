@@ -249,7 +249,7 @@ def test_aggregation_math():
 def test_assignment_same_minute_wait_zero():
     """Заказ, созданный при свободном водителе, назначается в минуту создания (§3.7)."""
 
-    writer = run_minutes(micro_config(population={"scale": 50.0}), 15)
+    writer = run_minutes(micro_config(population={"scale": 2.0}), 15)
     assigned = [
         trip
         for trip in writer.trips
@@ -317,7 +317,7 @@ def test_assignment_saves_from_expiry():
             "zones": MICRO_ZONES,
             "roads": [{"from_zone": 0, "to_zone": 1, "minutes": 5.0}],
         },
-        population={"scale": 50.0},
+        population={"scale": 2.0},
         drivers={"count": 1, "wait_limit_min": 6},
     )
     writer = run_minutes(world, 30)
@@ -585,7 +585,7 @@ def test_driver_outside_radius_not_assigned() -> None:
             "zones": [{**MICRO_ZONES[0], "attract_origin": 0.0}, MICRO_ZONES[1]],
             "roads": [{"from_zone": 0, "to_zone": 1, "minutes": 30.0}],
         },
-        population={"scale": 50.0},
+        population={"scale": 2.0},
         drivers={
             "count": 1,
             "wait_limit_min": 6,
@@ -609,7 +609,7 @@ def test_rain_narrows_radius() -> None:
                 "zones": [{**MICRO_ZONES[0], "attract_origin": 0.0}, MICRO_ZONES[1]],
                 "roads": [{"from_zone": 0, "to_zone": 1, "minutes": 9.0}],
             },
-            population={"scale": 50.0},
+            population={"scale": 2.0},
             drivers={
                 "count": 1,
                 "wait_limit_min": 6,
@@ -713,7 +713,7 @@ def test_pickup_within_grace_not_drawn() -> None:
             "zones": [{**MICRO_ZONES[0], "attract_origin": 0.0}, MICRO_ZONES[1]],
             "roads": [{"from_zone": 0, "to_zone": 1, "minutes": 5.0}],
         },
-        population={"scale": 50.0},
+        population={"scale": 2.0},
         drivers={
             "count": 1,
             "wait_limit_min": 6,
@@ -966,7 +966,7 @@ def test_shifts_online_driver_home_zone_same_minute() -> None:
 def test_shifts_online_follows_target() -> None:
     """Сценарий «Число на смене следует цели»: 2 суток, поминутно online − метки = T(t)."""
 
-    cfg = _micro_shift_config(population={"scale": 50.0})
+    cfg = _micro_shift_config(population={"scale": 2.0})
     engine = Engine(cfg, seed=7)
     observed: list[tuple[object, int]] = []
     engine.run(
@@ -988,7 +988,7 @@ def test_shifts_do_not_consume_rng() -> None:
 
     def snapshot(enabled: bool) -> tuple[list, list, list]:
         cfg = _micro_shift_config(
-            population={"scale": 50.0},
+            population={"scale": 2.0},
             drivers={"count": 10, "shifts": {"enabled": enabled}},
         )
         records: list = []
@@ -1015,7 +1015,7 @@ def test_shifts_do_not_consume_rng() -> None:
 def test_shifts_deterministic() -> None:
     """Сценарий «Смены детерминированы»: два прогона одного seed равны побайтово."""
 
-    cfg = _micro_shift_config(population={"scale": 50.0}, drivers={"count": 10})
+    cfg = _micro_shift_config(population={"scale": 2.0}, drivers={"count": 10})
 
     def run() -> tuple[list[dict], list[dict]]:
         writer = StubWriter()
@@ -1331,7 +1331,7 @@ def test_callout_does_not_consume_rng() -> None:
 
     def snapshot(enabled: bool) -> tuple[list[bool], list[tuple[float, ...]]]:
         cfg = micro_config(
-            population={"scale": 50.0},
+            population={"scale": 2.0},
             drivers={
                 "count": 20,
                 "wait_limit_min": 6,

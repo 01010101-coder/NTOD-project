@@ -1,15 +1,17 @@
 """Сквозной конвейер `make world` и параметр CONFIG (change world-final-config).
 
-Сценарии спеки ``build-tooling`` проверяются на малом мире (4 + 2 суток,
-``max_epochs`` 2, две зоны): временный конфиг финального типа (все механизмы
+Сценарии спеки ``build-tooling`` проверяются на малом мире (2 + 1 сутки,
+``max_epochs`` 1, две зоны): временный конфиг финального типа (все механизмы
 включены, канал ``both``, метка ``harm``) с путями во временном каталоге.
 Конвейер запускается настоящим make из корня проекта — проверяется порядок и
 факт создания всех артефактов, а также остановка на первом шаге с ошибкой.
 """
 
+import json
 import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -50,7 +52,7 @@ def _write_config(tmp_path: Path, *, ml_db: Path | None = None) -> Path:
             "zones": MICRO_ZONES,
             "roads": [{"from_zone": 0, "to_zone": 1, "minutes": 10.0}],
         },
-        "population": {"scale": 2.0},
+        "population": {"scale": 1.0},
         "drivers": {
             "count": 8,
             "wait_limit_min": 6,
@@ -82,9 +84,9 @@ def _write_config(tmp_path: Path, *, ml_db: Path | None = None) -> Path:
         "ml": {
             "db": str(root / "epoch.db" if ml_db is None else ml_db),
             "artifacts_root": str(root / "artifacts"),
-            "train_days": 4,
+            "train_days": 2,
             "val_days": 1,
-            "test_days": 2,
+            "test_days": 1,
             "window_hours": 1,
             "zone_embed_dim": 4,
             "mlp_hidden": [16, 128],
@@ -92,8 +94,8 @@ def _write_config(tmp_path: Path, *, ml_db: Path | None = None) -> Path:
             "dropout": 0.0,
             "lr": 0.01,
             "batch_size": 128,
-            "max_epochs": 2,
-            "patience": 2,
+            "max_epochs": 1,
+            "patience": 1,
             "seed": 42,
             "deficit_label": "harm",
             "planning": {
@@ -101,6 +103,7 @@ def _write_config(tmp_path: Path, *, ml_db: Path | None = None) -> Path:
                 "window_min": 30,
                 "artifacts_root": str(root / "planning"),
             },
+            "action": {"db": str(root / "action_epoch.db")},
         },
         "policy": {
             "worlds_dir": str(root / "worlds"),
@@ -108,6 +111,13 @@ def _write_config(tmp_path: Path, *, ml_db: Path | None = None) -> Path:
             # Строки flow-формата: калибровки правят их точечно, сохраняя отступы.
             "shift": {"mlp": 0.0, "lstm": 0.0},
             "signal": {"threshold": {"mlp": 0.5, "lstm": 0.5}},
+            "action": {"cost": 0.3, "signal_threshold": None},
+            "live_calibration": {
+                "target": 0.12,
+                "tolerance": 0.05,
+                "max_iter": 2,
+                "max_rounds": 1,
+            },
         },
     }
     (tmp_path / "world").mkdir(parents=True, exist_ok=True)
@@ -130,6 +140,7 @@ def _run_make(*args: str) -> subprocess.CompletedProcess:
     )
 
 
+@pytest.mark.slow
 def test_make_world_small_end_to_end(tmp_path: Path) -> None:
     """`make world CONFIG=<малый мир>`: exit 0 и все артефакты конвейера (3.1)."""
 
@@ -149,14 +160,22 @@ def test_make_world_small_end_to_end(tmp_path: Path) -> None:
             "metrics.json",
         }
         assert len(list((root / "planning").glob(f"{family}-v1-*"))) == 1
-    assert (root / "artifacts" / "policy-calibration.json").is_file()
-    assert (root / "artifacts" / "signal-calibration.json").is_file()
-    for branch in ("a-base", "b-reactive", "c-mlp", "d-lstm"):
+    policy_json = json.loads((root / "artifacts" / "policy-calibration.json").read_text())
+    signal_json = json.loads((root / "artifacts" / "signal-calibration.json").read_text())
+    assert policy_json["mode"] == "live"
+    assert signal_json["mode"] == "live"
+    assert "action" in policy_json["families"]
+    assert "action" in signal_json["families"]
+    assert (root / "action_epoch.db").is_file()
+    assert (root / "action_epoch.episodes.csv").is_file()
+    assert len(list((root / "artifacts" / "action").glob("mlp-v1-*"))) == 1
+    for branch in ("a-base", "b-reactive", "c-mlp", "d-lstm", "e-action"):
         assert (root / "worlds" / f"{branch}.db").is_file()
         assert (root / "worlds" / f"{branch}.meta.json").is_file()
     # Сводка plan-eval — таблица «модель × горизонт» в stdout.
     assert "model" in result.stdout and "horizon" in result.stdout
     assert "mlp" in result.stdout and "календарь" in result.stdout
+    assert "effect" in result.stdout and "monotonicity" in result.stdout
     # Калибровки точечно обновили именно временный конфиг.
     assert f"config={config}" in result.stdout
 

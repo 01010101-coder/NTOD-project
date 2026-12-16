@@ -161,16 +161,45 @@ def _pick_destination(
     На эталоне показатели экспоненты в диапазоне ``[exp(−1.4), exp(−1/3)]`` —
     переполнений нет.
     """
-    candidates = [zone for zone in city.zones if zone.id != origin.id]
-    ids = np.array([zone.id for zone in candidates])
-    weights = np.array(
-        [
-            zone.attract_dest
-            * np.exp(-city.path_min[origin.id, zone.id] / cfg.demand.dest_decay_min)
-            for zone in candidates
-        ]
-    )
-    return int(rng.choice(ids, p=weights / weights.sum()))
+    ids, probs = _destination_distribution(city, origin.id, cfg.demand.dest_decay_min)
+    return int(rng.choice(ids, p=probs))
+
+
+_DEST_CACHE: dict[int, tuple[CitySpec, dict[tuple[int, float], tuple[np.ndarray, np.ndarray]]]] = {}
+"""Кэш распределений назначения по городу: id(city) → (city, {(origin, decay): (ids, p)}).
+
+Город неизменен на прогон, поэтому веса считаются один раз на зону вместо
+одного раза на пассажира; значения те же, поток ``rng`` не меняется. Ссылка на
+сам ``city`` в записи защищает от повторного использования ``id`` объекта.
+"""
+
+
+def _destination_distribution(
+    city: CitySpec, origin_id: int, decay_min: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Кандидаты и нормированные веса назначения для зоны ``origin_id`` (с кэшем)."""
+
+    entry = _DEST_CACHE.get(id(city))
+    if entry is None or entry[0] is not city:
+        if len(_DEST_CACHE) > 64:
+            _DEST_CACHE.clear()
+        entry = (city, {})
+        _DEST_CACHE[id(city)] = entry
+    per_city = entry[1]
+    key = (origin_id, decay_min)
+    cached = per_city.get(key)
+    if cached is None:
+        candidates = [zone for zone in city.zones if zone.id != origin_id]
+        ids = np.array([zone.id for zone in candidates])
+        weights = np.array(
+            [
+                zone.attract_dest * np.exp(-city.path_min[origin_id, zone.id] / decay_min)
+                for zone in candidates
+            ]
+        )
+        cached = (ids, weights / weights.sum())
+        per_city[key] = cached
+    return cached
 
 
 def _is_expired(trip: TripRequest, t: datetime, cfg: AppConfig, *, assigned: bool) -> bool:

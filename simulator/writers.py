@@ -17,6 +17,20 @@ GUARD_MESSAGE = "генерация требует пустой таблицы t
 _PROGRESS_FORMAT = "[{stamp}] trips={count} elapsed={sec:.1f}s"
 
 
+class NullTripWriter:
+    """Писатель без записи: шов ``TripWriter`` для калибровочных прогонов без диска.
+
+    Движок отдаёт те же батчи, что и в генерации ветки; реализация их
+    отбрасывает. Мир и ``Summary`` (кроме wall) совпадают с прогоном в SQLite.
+    """
+
+    def write_trips(self, rows: list[dict]) -> None:
+        """Принять батч ``trips`` и ничего не сохранить."""
+
+    def write_metrics(self, rows: list[dict]) -> None:
+        """Принять батч ``zone_metrics_5min`` и ничего не сохранить."""
+
+
 class SqliteTripWriter:
     """sqlite-реализация ``TripWriter`` (§10.12) поверх ``storage.repo``.
 

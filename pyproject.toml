@@ -23,6 +23,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest",
+    "pytest-xdist",
     "ruff",
     "httpx2",
 ]
@@ -53,3 +54,10 @@ select = ["E", "F", "I", "W", "UP"]
 # pytest: тесты собираются из каталога tests/ (по файлу на модуль).
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Параллельный прогон по умолчанию (pytest-xdist): worksteal перераспределяет
+# хвост медленных тестов между освободившимися воркерами. Отладка одного
+# теста без воркеров: `pytest -n0 ...`. Тесты с маркером slow (сквозной
+# `make world`) по умолчанию пропускаются — полный набор: `make test-all`
+# (или `pytest -m ""`).
+addopts = "-n auto --dist worksteal -m 'not slow'"
+markers = ["slow: сквозной конвейер из подпроцессов (~1-2 мин), только в make test-all"]

@@ -391,15 +391,18 @@ def test_ws_seek_snapshot_and_clamp():
     cfg = micro_config(population={"scale": 50.0})
     with make_client(cfg, days=0.3) as client:
         controller = client.app.state.replay
-        wait_filled(client, 420)
+        # Ждём весь лог (0.3 сут = 432 мин): иначе фоновый прогон продолжает
+        # расти, между ответами seek вклиниваются log-extended, а край в конце
+        # теста «уезжает» — гонка, ронявшая тест под нагрузкой.
+        wait_filled(client, 432)
 
         with client.websocket_connect("/ws/replay") as ws:
-            ws.receive_json(), ws.receive_json()  # state, snapshot минуты 0
+            receive_until(ws, "state"), receive_until(ws, "snapshot")  # минута 0
 
             minute = 400
             ws.send_json({"cmd": "seek", "t": "2026-11-02 06:40:00"})  # минута 400
-            state = ws.receive_json()
-            snapshot = ws.receive_json()
+            state = receive_until(ws, "state")
+            snapshot = receive_until(ws, "snapshot")
             assert state["type"] == "state" and state["index"] == minute
             assert snapshot["index"] == minute
             record = controller.log.record(minute)
@@ -566,6 +569,7 @@ def test_api_worlds_registry(tmp_path):
         "b-reactive",
         "c-mlp",
         "d-lstm",
+        "e-action",
     ]
     assert entries[0]["label"] == EPOCH_LABEL
     assert "rng-разделения" in entries[0]["label"]

@@ -45,10 +45,12 @@ from simulator.engine import Engine
 from simulator.env import WorldEnv
 from simulator.live import AssignEvent, MinuteRecord
 from simulator.policy import (
+    ActionContour,
     LiveRowSource,
     NetworkPredictor,
     PlanningSignalContour,
     PolicyContour,
+    ReactiveContour,
     ReactiveSignalContour,
     compose_tariff,
     has_deficit,
@@ -278,7 +280,7 @@ def micro_config(**overrides: Any) -> AppConfig:
 # Форс-события мира эквивалентности: дождь с 00:00 на 1 ч и инъекция ×1.5 на
 # весь день — колонки среды (is_rain, event, price_multiplier) нетривиальны.
 LIVE_WORLD = micro_config(
-    population={"scale": 50.0},
+    population={"scale": 2.0},
     weather={
         "rain_day_chance": 1.0,
         "episode_start_h": [0, 0],
@@ -342,7 +344,7 @@ def test_metrics_observer_matches_db(tmp_path: Path) -> None:
 def test_metrics_observer_purity() -> None:
     """Наблюдение метрик не меняет мир: таблицы и Summary прогонов совпадают."""
 
-    cfg = micro_config(population={"scale": 50.0})
+    cfg = micro_config(population={"scale": 2.0})
 
     def run(*, collect: bool):
         conn = connect(":memory:")
@@ -381,7 +383,7 @@ def test_world_tariff_matches_env_and_independent_of_price_fn() -> None:
     """
 
     cfg = micro_config(
-        population={"scale": 50.0},
+        population={"scale": 2.0},
         pricing={
             "surge_injection": {
                 "day_chance": 1.0,
@@ -506,7 +508,7 @@ def test_live_source_partial_window_warmup_none() -> None:
     with pytest.raises(ValueError):  # пустой источник границ не имеет
         live.time_range()
 
-    Engine(micro_config(population={"scale": 50.0})).run(
+    Engine(micro_config(population={"scale": 2.0})).run(
         40 / 1440, StubWriter(), on_minute=live.on_minute, on_metrics_row=live.on_metrics_row
     )
     assert live.time_range() == (SIM_START_DT, add_minutes(SIM_START_DT, 35))  # 00:00..00:35
@@ -809,7 +811,7 @@ def test_live_source_future_records_do_not_change_windows() -> None:
 def test_contour_regeneration_identical(tmp_path: Path) -> None:
     """Повторная генерация ветки со стаб-политикой — побайтово те же таблицы (задача 4.3)."""
 
-    cfg = micro_config(population={"scale": 50.0}, ml={"train_days": 0})
+    cfg = micro_config(population={"scale": 2.0}, ml={"train_days": 0})
     conns = []
     for name in ("a.db", "b.db"):
         conn = connect(str(tmp_path / name))
@@ -832,7 +834,7 @@ def test_contour_regeneration_identical(tmp_path: Path) -> None:
 def test_activation_prefix_equals_a_base(tmp_path: Path) -> None:
     """До границы активации таблицы равны a-base, после — различаются (задача 4.4)."""
 
-    cfg = micro_config(population={"scale": 50.0}, ml={"train_days": 1})  # активация день 2
+    cfg = micro_config(population={"scale": 2.0}, ml={"train_days": 1})  # активация день 2
     boundary_iso = "2026-11-03 00:00:00"
 
     conn_a = connect(str(tmp_path / "a.db"))
@@ -858,6 +860,34 @@ def test_activation_prefix_equals_a_base(tmp_path: Path) -> None:
     prefix_trips_b = [row for row in trips_b if row[1] < boundary_iso]
     assert prefix_trips_a and prefix_trips_a == prefix_trips_b
     assert trips_a != trips_b
+
+
+def test_explicit_activation_boundary() -> None:
+    """Явная граница «первый бакет дня 29» при ``train_days: 30`` (сценарий спеки).
+
+    Политика активна с ``sim_start + 28 суток``; последний бакет дня 28 инертен;
+    ``fire_slots`` считается только с этой границы.
+    """
+
+    cfg = micro_config(ml={"train_days": 30})
+    activation = add_minutes(world_start(cfg), 28 * 1440)
+    stub = StubPredictor({0: 0.90, 1: 0.90})
+    contour = PolicyContour(cfg, stub, LiveRowSource(), activation=activation)
+    contour.bind(Engine(cfg))
+
+    last_of_day_28 = add_minutes(activation, -1)
+    assert contour.price(0, last_of_day_28) == 1.0
+    assert contour.fire_slots == 0
+    assert not stub.calls
+
+    assert contour.price(0, activation) == pytest.approx(1.50)
+    assert contour.fire_slots == 1
+    assert contour.fire_count == 1
+
+    reactive = ReactiveContour(cfg, LiveRowSource(), activation=activation)
+    reactive.bind(Engine(cfg))
+    assert reactive.price(1, last_of_day_28) == 1.0
+    assert reactive.fire_slots == 0
 
 
 # --- Группа 5: контуры сигнала водителям (change policy-driver-signal) ------
@@ -935,6 +965,28 @@ def test_planning_signal_by_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
     assert contour.fire_rate == pytest.approx(0.5)
 
 
+def test_planning_signal_explicit_activation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Контур сигнала принимает явную границу активации, как контур цены."""
+
+    import simulator.policy as policy_module
+
+    stub = StubPredictor({0: 0.90})
+
+    def _planning_stub(*args: object, **kwargs: object) -> StubPredictor:
+        return stub
+
+    monkeypatch.setattr(policy_module, "PlanningPredictor", _planning_stub)
+    cfg = _signal_config()
+    cfg = cfg.model_copy(update={"ml": cfg.ml.model_copy(update={"train_days": 30})})
+    activation = add_minutes(world_start(cfg), 28 * 1440)
+    contour = PlanningSignalContour(cfg, LiveRowSource(), family="mlp", activation=activation)
+    contour.bind(Engine(cfg))
+    assert contour.price(0, add_minutes(activation, -1)) == 1.0
+    assert contour.fire_slots == 0
+    assert contour.price(0, activation) == pytest.approx(1.30)
+    assert contour.fire_slots == 1
+
+
 def test_signal_before_activation_returns_world_tariff(monkeypatch: pytest.MonkeyPatch) -> None:
     """Сценарий «До активации сигнал равен тарифу мира»: кэш и счётчики не растут."""
 
@@ -977,3 +1029,70 @@ def test_negative_shift_keeps_upper_stairs_reachable() -> None:
     mults = [stair_multiplier(p, delta, DEFAULT_STAIRS) for p in probs]
     assert mults == sorted(mults)
     assert {1.15, 1.30, 1.50} <= set(mults)
+
+
+class _BalanceStub:
+    """Стаб сети действия со счётами сценария «выбор по балансу»."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def predict(self, zone_id: int, ts) -> dict[float, tuple[float, float]]:
+        self.calls += 1
+        return {
+            1.0: (2.0, 60.0),
+            1.15: (1.6, 59.0),
+            1.30: (1.0, 57.0),
+            1.50: (0.9, 55.0),
+        }
+
+
+def _action_cfg(cost: float):
+    """Мир с явной ручкой c и активацией с первой минуты."""
+
+    cfg = micro_config()
+    return cfg.model_copy(
+        update={
+            "policy": cfg.policy.model_copy(
+                update={"action": cfg.policy.action.model_copy(update={"cost": cost})}
+            )
+        }
+    )
+
+
+def test_action_contour_chooses_by_balance() -> None:
+    """При cost 0.2 минимум J — ступень ×1.30."""
+
+    cfg = _action_cfg(0.2)
+    stub = _BalanceStub()
+    contour = ActionContour(cfg, stub, LiveRowSource(), activation=world_start(cfg))
+    contour.bind(Engine(cfg))
+    assert contour.price(0, world_start(cfg)) == pytest.approx(1.30)
+
+
+def test_action_contour_holds_surcharge() -> None:
+    """Выбор ×1.30 держится 6 бакетов без повторного вызова прогнозиста."""
+
+    cfg = _action_cfg(0.2)
+    stub = _BalanceStub()
+    start = world_start(cfg)
+    contour = ActionContour(cfg, stub, LiveRowSource(), activation=start)
+    contour.bind(Engine(cfg))
+    for offset in range(0, 30, 5):
+        assert contour.price(0, add_minutes(start, offset)) == pytest.approx(1.30)
+    assert stub.calls == 1
+    contour.price(0, add_minutes(start, 30))
+    assert stub.calls == 2
+
+
+def test_action_contour_large_cost_never_fires() -> None:
+    """Дорогая потеря пассажира оставляет тариф мира, доля срабатываний 0."""
+
+    cfg = _action_cfg(100.0)
+    stub = _BalanceStub()
+    start = world_start(cfg)
+    contour = ActionContour(cfg, stub, LiveRowSource(), activation=start)
+    contour.bind(Engine(cfg))
+    for offset in range(0, 20, 5):
+        assert contour.price(0, add_minutes(start, offset)) == pytest.approx(1.0)
+    assert contour.fire_rate == 0.0

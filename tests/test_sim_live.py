@@ -175,7 +175,7 @@ def test_cancellation_events_match_trips():
             "zones": [MICRO_ZONES[0], {**MICRO_ZONES[1], "attract_origin": 0.0}],
             "roads": [{"from_zone": 0, "to_zone": 1, "minutes": 5.0}],
         },
-        population={"scale": 50.0},
+        population={"scale": 2.0},
         drivers={
             "count": 1,
             "wait_limit_min": 6,
@@ -236,7 +236,7 @@ def test_first_record_matches_world_start():
     # водитель из неё (путь 0 < 30), иначе из другой свободной зоны; снапшот
     # на конец минуты = старт минус назначения минуты (30-минутная дорога
     # исключает высадки в ту же минуту, лимит ожидания — истечения).
-    busy_cfg = micro_config(population={"scale": 50.0}, drivers={"count": 4, "wait_limit_min": 6})
+    busy_cfg = micro_config(population={"scale": 2.0}, drivers={"count": 4, "wait_limit_min": 6})
     _summary, records, _conn = run_with_records(busy_cfg, 1 / 1440)
     first = records[0]
     assert first.t == SIM_START_DT
@@ -256,7 +256,7 @@ def test_first_record_matches_world_start():
 def test_drain_records():
     """Записи дренажа продолжаются за границей суток до терминального состояния."""
 
-    cfg = micro_config(population={"scale": 50.0}, drivers={"count": 1, "wait_limit_min": 6})
+    cfg = micro_config(population={"scale": 2.0}, drivers={"count": 1, "wait_limit_min": 6})
     summary, records, _conn = run_with_records(cfg, 1)
     boundary = add_minutes(SIM_START_DT, 1440)
     assert len(records) > 1440, "хвост активен, записи дренажа отсутствуют"
@@ -290,7 +290,7 @@ def test_drain_records():
 def test_observer_purity():
     """Наблюдатель — чистое чтение: таблицы и Summary не меняются, записи детерминированы."""
 
-    cfg = micro_config(population={"scale": 50.0}, drivers={"count": 3, "wait_limit_min": 6})
+    cfg = micro_config(population={"scale": 2.0}, drivers={"count": 3, "wait_limit_min": 6})
 
     def run(*, collect: bool):
         conn = connect(":memory:")
@@ -334,7 +334,7 @@ def test_observer_purity():
 def test_events_match_trips():
     """Каждой строке trips соответствует цепочка событий с согласованными временами и зонами."""
 
-    cfg = micro_config(population={"scale": 50.0}, drivers={"count": 3, "wait_limit_min": 6})
+    cfg = micro_config(population={"scale": 2.0}, drivers={"count": 3, "wait_limit_min": 6})
     summary, records, conn = run_with_records(cfg, 1)
     assert summary.trips_total > 0
 
@@ -414,7 +414,7 @@ def test_events_match_trips():
 def test_free_park_invariant():
     """Сумма free_by_zone каждой записи = парк минус активные поездки на конец минуты."""
 
-    cfg = micro_config(population={"scale": 50.0}, drivers={"count": 3, "wait_limit_min": 6})
+    cfg = micro_config(population={"scale": 2.0}, drivers={"count": 3, "wait_limit_min": 6})
     _summary, records, _conn = run_with_records(cfg, 1)
     assert records
     active: set[int] = set()
@@ -427,7 +427,7 @@ def test_free_park_invariant():
 def test_minute_rhythm():
     """Сутки с наблюдателем: ровно days × 1440 записей основной фазы, t + 1 минута, секунды 00."""
 
-    cfg = micro_config(population={"scale": 50.0}, drivers={"count": 3, "wait_limit_min": 6})
+    cfg = micro_config(population={"scale": 2.0}, drivers={"count": 3, "wait_limit_min": 6})
     _summary, records, _conn = run_with_records(cfg, 1)
     assert len(records) > 1440  # хвост активен: есть и основная фаза, и дренаж
     assert records[0].t == SIM_START_DT
@@ -446,7 +446,7 @@ def test_minute_rhythm():
 def test_online_drivers_equals_fleet_without_shifts():
     """Сценарий «Без смен на смене весь парк»: ``online_drivers == count`` в каждой записи."""
 
-    cfg = micro_config(population={"scale": 50.0}, drivers={"count": 3, "wait_limit_min": 6})
+    cfg = micro_config(population={"scale": 2.0}, drivers={"count": 3, "wait_limit_min": 6})
     _summary, records, _conn = run_with_records(cfg, 1)
     assert records
     assert all(record.online_drivers == cfg.drivers.count for record in records)
@@ -457,7 +457,7 @@ def test_online_drivers_consistent_with_free_park():
     """Сценарий «Свободный парк согласован с числом на смене» (без отклика)."""
 
     cfg = micro_config(
-        population={"scale": 50.0},
+        population={"scale": 2.0},
         drivers={"count": 10, "wait_limit_min": 6, "shifts": {"enabled": True}},
     )
     _summary, records, _conn = run_with_records(cfg, 1)

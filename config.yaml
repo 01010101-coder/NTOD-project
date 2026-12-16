@@ -138,6 +138,15 @@ ml:                             # приложение А плана M3 (change 
     horizons_min: [60, 120]     # горизонты упреждения, минут (кратны 5, [15, 240])
     window_min: 30              # окно цели: вред хотя бы в одном бакете окна
     artifacts_root: artifacts/planning  # отдельный корень, M3 его не читает
+  action:                       # сеть действия и эпоха исследования (change ml-action-model)
+    db: data/action_epoch.db
+    hold_min: 30                # удержание тарифа и горизонт цели, минуты
+    mults: [1.0, 1.15, 1.30, 1.50]
+    explore:
+      coverage: 0.18
+      duration_min: [15, 60]
+      probs: [0.25, 0.25, 0.25, 0.25]
+      base: none                # none | reactive
 
 policy:                         # ценовые политики (change m6-policy; прил. А плана M5+M6)
   horizon_min: 15               # лучший test-F1; фиксируется до генерации веток
@@ -156,3 +165,12 @@ policy:                         # ценовые политики (change m6-pol
     mult: 1.30                  # единственная ступень сигнала (> 1.0)
     target_fire_rate: 0.15      # цель калибровки порога: доля срабатываний (0, 1)
     threshold: {mlp: 0.5, lstm: 0.5}  # порог вероятности вреда по семействам, [0, 1]
+  live_calibration:             # живая калибровка бюджета (change policy-live-calibration)
+    target: reactive            # цель — живая доля ветки B; либо число в (0, 1)
+    tolerance: 0.01             # допуск доли срабатываний
+    max_iter: 8                 # максимум прогонов поиска одной ручки
+    max_rounds: 2               # раунды «сигнал → цена» при канале both
+    window_days: null           # null = ml.val_days (только валидационные дни)
+  action:                       # ручки ветки E (change ml-action-model)
+    cost: 0.3                   # цена отпугнутого заказа в единицах вреда, [0, 5]
+    signal_threshold: null      # null = порог mlp из policy.signal.threshold

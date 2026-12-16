@@ -26,12 +26,14 @@ CLI (задача 1.5): argv-вызов на мини-артефактах — e
 """
 
 import json
+import math
 import shutil
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
 import pytest
+import yaml
 
 from common.config import AppConfig, MlCfg, PolicyCfg, load_config
 from ml.dataset import SqliteRowSource
@@ -41,10 +43,12 @@ from ml.train import model_version_for, prepare_training_data, save_model_artifa
 from simulator.policy import LiveRowSource, PlanningSignalContour
 from simulator.policy_calibration import (
     TOLERANCE,
+    calibrate_live,
     calibrate_shifts,
     calibrate_signal,
     fire_fraction,
     fit_delta,
+    fit_live,
     fit_threshold,
     main,
     threshold_fire_fraction,
@@ -747,3 +751,368 @@ def test_planning_signal_contour_horizon_outside_snapshot(
             family="mlp",
             artifacts_root=planning_artifacts_root,
         )
+
+
+# ---------------------------------------------------------------------------
+# change policy-live-calibration: живой поиск и оркестрация
+# ---------------------------------------------------------------------------
+
+
+def test_fit_live_smooth_converges_in_five() -> None:
+    """Монотонная гладкая доля сходится к цели за ≤ 5 вызовов."""
+
+    calls: list[float] = []
+
+    def logistic(x: float) -> float:
+        calls.append(x)
+        return 1.0 / (1.0 + math.exp(-12.0 * (x - 0.25)))
+
+    fit = fit_live(
+        logistic,
+        lo=-1.0,
+        hi=1.0,
+        start=0.0,
+        target=0.5,
+        tolerance=0.01,
+        max_iter=8,
+        increasing=True,
+    )
+    assert fit.target_reached is True
+    assert abs(fit.fire_rate - 0.5) <= 0.01
+    assert len(fit.trace) <= 5
+    assert len(calls) == len(fit.trace)
+
+
+def test_fit_live_step_returns_best_not_reached() -> None:
+    """Ступенчатая доля: лучшая точка и признак недостижения."""
+
+    def step(x: float) -> float:
+        return 0.0 if x < 0.4 else 0.8
+
+    fit = fit_live(
+        step,
+        lo=-1.0,
+        hi=1.0,
+        start=0.0,
+        target=0.3,
+        tolerance=0.01,
+        max_iter=8,
+        increasing=True,
+    )
+    assert fit.target_reached is False
+    assert fit.fire_rate == pytest.approx(0.0)
+
+
+def test_fit_live_decreasing_threshold() -> None:
+    """Убывающая по ручке доля (порог) выводится к цели."""
+
+    def decreasing(x: float) -> float:
+        return 1.0 - x
+
+    fit = fit_live(
+        decreasing,
+        lo=0.0,
+        hi=1.0,
+        start=0.5,
+        target=0.3,
+        tolerance=0.01,
+        max_iter=8,
+        increasing=False,
+    )
+    assert fit.target_reached is True
+    assert abs(fit.fire_rate - 0.3) <= 0.01
+    assert abs(fit.value - 0.7) <= 0.05
+
+
+def test_fit_live_deterministic() -> None:
+    """Повторный вызов на той же функции даёт ту же трассу и точку."""
+
+    def smooth(x: float) -> float:
+        return 1.0 / (1.0 + math.exp(-8.0 * (x - 0.1)))
+
+    first = fit_live(smooth, -1.0, 1.0, 0.0, 0.4, 0.01, 8, True)
+    second = fit_live(smooth, -1.0, 1.0, 0.0, 0.4, 0.01, 8, True)
+    assert first == second
+
+
+def _graded_predictor() -> type:
+    """Стаб-прогнозист: p = (zone + bucket) % 10 / 10 — доля монотонна по δ и порогу."""
+
+    class GradedPredictor:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return
+
+        def predict(self, zone_id: int, ts: datetime) -> float:
+            bucket = (ts.hour * 60 + ts.minute) // 5
+            return ((zone_id + bucket) % 10) / 10.0
+
+    return GradedPredictor
+
+
+def _graded_action_predictor() -> type:
+    """Стаб сети действия: доля надбавок убывает по cost, убывает по порогу не нужна."""
+
+    class GradedActionPredictor:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return
+
+        def predict(self, zone_id: int, ts: datetime) -> dict[float, tuple[float, float]]:
+            # Редкий всплеск (~1/7 бакетов): при hold_min=5 доля около 0.15 уже при cost 0.3,
+            # а при большом cost выгода не окупает даже его. Доля невозрастает по cost.
+            bucket = (ts.hour * 60 + ts.minute) // 5
+            benefit = 0.8 if (zone_id * 3 + bucket) % 7 == 0 else 0.05
+            return {
+                1.0: (1.0, 20.0),
+                1.15: (1.0 - benefit, 19.0),
+                1.30: (1.0 - benefit, 18.0),
+                1.50: (1.0 - benefit, 17.0),
+            }
+
+    return GradedActionPredictor
+
+
+def _live_world_config(
+    tmp_path: Path,
+    *,
+    target: str | float,
+    channel: str,
+    window_days: int | None = None,
+) -> AppConfig:
+    """Короткий мир со стаб-артефактами (пустые каталоги — guard, не загрузка)."""
+
+    artifacts = tmp_path / "artifacts"
+    planning = tmp_path / "planning"
+    for family in ("mlp", "lstm"):
+        (artifacts / f"{family}-v1-stub").mkdir(parents=True, exist_ok=True)
+        (planning / f"{family}-v1-stub").mkdir(parents=True, exist_ok=True)
+    (artifacts / "action" / "mlp-v1-stub").mkdir(parents=True, exist_ok=True)
+    live: dict = {
+        "target": target,
+        "tolerance": 0.04,
+        "max_iter": 5,
+        "max_rounds": 1,
+    }
+    if window_days is not None:
+        live["window_days"] = window_days
+    return AppConfig.model_validate(
+        {
+            "seed": 7,
+            "city": {
+                "zones": [
+                    {
+                        "id": 0,
+                        "name": "a",
+                        "archetype": "residential",
+                        "attract_origin": 1.0,
+                        "attract_dest": 1.0,
+                        "map": {"x": 0.0, "y": 0.0},
+                    },
+                    {
+                        "id": 1,
+                        "name": "b",
+                        "archetype": "business",
+                        "attract_origin": 1.0,
+                        "attract_dest": 1.0,
+                        "map": {"x": 10.0, "y": 0.0},
+                    },
+                ],
+                "roads": [{"from_zone": 0, "to_zone": 1, "minutes": 30.0}],
+            },
+            "population": {"scale": 2.0},
+            "drivers": {"count": 4, "wait_limit_min": 6},
+            "weather": {
+                "rain_day_chance": 0.0,
+                "episode_start_h": [0, 0],
+                "episode_duration_h": [1, 1],
+            },
+            "pricing": {"surge_injection": {"day_chance": 0.0}},
+            "ml": {
+                "artifacts_root": str(artifacts),
+                "train_days": 2,
+                "val_days": 1,
+                "test_days": 1,
+                "planning": {"artifacts_root": str(planning)},
+                "action": {"hold_min": 5},
+            },
+            "policy": {
+                "channel": channel,
+                "shift": {"mlp": 0.0, "lstm": 0.0},
+                "signal": {"threshold": {"mlp": 0.5, "lstm": 0.5}},
+                "live_calibration": live,
+            },
+        }
+    )
+
+
+def _patch_live_predictors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Подменить сетевые прогнозисты стабом с монотонной долей."""
+
+    stub = _graded_predictor()
+    monkeypatch.setattr("simulator.branches.NetworkPredictor", stub)
+    monkeypatch.setattr("simulator.policy.PlanningPredictor", stub)
+    monkeypatch.setattr("simulator.branches.ActionPredictor", _graded_action_predictor())
+
+
+def test_calibrate_live_numeric_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Числовая цель 0.20 достигается в допуске; json mode=live, трасса ≤ max_iter."""
+
+    _patch_live_predictors(monkeypatch)
+    cfg = _live_world_config(tmp_path, target=0.20, channel="price")
+    policy_payload, _signal_payload = calibrate_live(cfg)
+    assert policy_payload["mode"] == "live"
+    assert policy_payload["target_source"] == pytest.approx(0.20)
+    for family in ("mlp", "lstm"):
+        entry = policy_payload["families"][family]
+        assert abs(entry["fire_rate"] - 0.20) <= cfg.policy.live_calibration.tolerance
+        assert entry["target_reached"] is True
+        family_trace = [row for row in policy_payload["trace"] if row["family"] == family]
+        assert 1 <= len(family_trace) <= cfg.policy.live_calibration.max_iter
+
+
+def test_calibrate_live_reactive_writes_b_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``target: reactive`` записывает доли B как цели обоих каналов."""
+
+    _patch_live_predictors(monkeypatch)
+    cfg = _live_world_config(tmp_path, target="reactive", channel="both")
+    policy_payload, signal_payload = calibrate_live(cfg)
+    assert policy_payload["target_source"] == "reactive"
+    assert signal_payload["target_source"] == "reactive"
+    assert policy_payload["reactive_fire_rate"] == pytest.approx(policy_payload["target_fire_rate"])
+    assert signal_payload["reactive_fire_rate"] == pytest.approx(signal_payload["target_fire_rate"])
+    assert 0.0 <= policy_payload["target_fire_rate"] <= 1.0
+    assert 0.0 <= signal_payload["target_fire_rate"] <= 1.0
+
+
+def test_calibrate_live_price_channel_keeps_threshold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Канал ``price`` не трогает порог сигнала."""
+
+    _patch_live_predictors(monkeypatch)
+    cfg = _live_world_config(tmp_path, target=0.20, channel="price")
+    before = dict(cfg.policy.signal.threshold)
+    _policy_payload, signal_payload = calibrate_live(cfg)
+    assert signal_payload["threshold"] == before
+    assert cfg.policy.signal.threshold == before
+
+
+def test_calibrate_live_missing_planning_before_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Нет артефактов планирования — FileNotFoundError до первого прогона."""
+
+    cfg = _live_world_config(tmp_path, target=0.20, channel="both")
+    for family in ("mlp", "lstm"):
+        path = Path(cfg.ml.planning.artifacts_root) / f"{family}-v1-stub"
+        path.rmdir()
+
+    def _boom(*args: object, **kwargs: object) -> dict:
+        raise AssertionError("прогон не должен начинаться")
+
+    monkeypatch.setattr("simulator.policy_calibration.run_branch_live", _boom)
+    with pytest.raises(FileNotFoundError):
+        calibrate_live(cfg)
+
+
+def _write_live_cli_config(path: Path, cfg: AppConfig) -> None:
+    """YAML короткого мира с flow-строками ``shift``/``threshold`` для точечной правки."""
+
+    dumped = json.loads(cfg.model_dump_json())
+    text = yaml.safe_dump(dumped, allow_unicode=True, sort_keys=False)
+    patched: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("shift:"):
+            patched.append("  shift: {mlp: 0.000, lstm: 0.000}  # δ")
+            continue
+        if stripped.startswith("threshold:") and "mlp" in stripped or stripped == "threshold:":
+            patched.append("    threshold: {mlp: 0.500, lstm: 0.500}  # порог")
+            continue
+        if stripped in {"mlp: 0.0", "lstm: 0.0", "mlp: 0.5", "lstm: 0.5"}:
+            continue
+        patched.append(line)
+    path.write_text("\n".join(patched) + "\n", encoding="utf-8")
+
+
+def test_cli_live_writes_json_and_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """CLI ``--live``: exit 0, json mode=live, конфиг обновлён точечно, повтор идентичен."""
+
+    _patch_live_predictors(monkeypatch)
+    cfg = _live_world_config(tmp_path, target=0.20, channel="price")
+    config_path = tmp_path / "config.yaml"
+    _write_live_cli_config(config_path, cfg)
+    original = config_path.read_text(encoding="utf-8")
+
+    rc = main(["--config", str(config_path), "--live"])
+    assert rc == 0
+    policy_path = Path(cfg.ml.artifacts_root) / "policy-calibration.json"
+    signal_path = Path(cfg.ml.artifacts_root) / "signal-calibration.json"
+    first_policy = json.loads(policy_path.read_text(encoding="utf-8"))
+    first_signal = json.loads(signal_path.read_text(encoding="utf-8"))
+    assert first_policy["mode"] == "live"
+    assert first_signal["mode"] == "live"
+    assert "window_covers_train_days" in first_policy
+    updated = config_path.read_text(encoding="utf-8")
+    assert updated != original
+    # Остальной YAML — те же строки: сравниваем без строки shift.
+    skipped = ("shift:", "cost:", "signal_threshold:")
+    orig_lines = [line for line in original.splitlines() if not line.strip().startswith(skipped)]
+    new_lines = [line for line in updated.splitlines() if not line.strip().startswith(skipped)]
+    assert orig_lines == new_lines
+
+    config_path.write_text(original, encoding="utf-8")
+    rc_again = main(["--config", str(config_path), "--live"])
+    assert rc_again == 0
+    second_policy = json.loads(policy_path.read_text(encoding="utf-8"))
+    second_signal = json.loads(signal_path.read_text(encoding="utf-8"))
+    assert second_policy == first_policy
+    assert second_signal == first_signal
+
+
+def test_cli_live_missing_artifacts_exit_2(tmp_path: Path) -> None:
+    """Нет артефактов M3: exit 2, json не созданы, конфиг не изменён."""
+
+    cfg = _live_world_config(tmp_path, target=0.20, channel="price")
+    for family in ("mlp", "lstm"):
+        (Path(cfg.ml.artifacts_root) / f"{family}-v1-stub").rmdir()
+    config_path = tmp_path / "config.yaml"
+    _write_live_cli_config(config_path, cfg)
+    original = config_path.read_bytes()
+
+    rc = main(["--config", str(config_path), "--live"])
+    assert rc == 2
+    assert not (Path(cfg.ml.artifacts_root) / "policy-calibration.json").exists()
+    assert not (Path(cfg.ml.artifacts_root) / "signal-calibration.json").exists()
+    assert config_path.read_bytes() == original
+
+
+def test_calibrate_live_action_cost_reaches_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ручка c выводится к числовой цели 0.15, json содержит запись action."""
+
+    _patch_live_predictors(monkeypatch)
+    cfg = _live_world_config(tmp_path, target=0.15, channel="price")
+    policy_payload, _signal_payload = calibrate_live(cfg)
+    entry = policy_payload["families"]["action"]
+    assert abs(entry["fire_rate"] - 0.15) <= cfg.policy.live_calibration.tolerance
+    assert entry["target_reached"] is True
+    assert entry["artifact_dir"]
+
+
+def test_calibrate_live_missing_action_artifact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Нет артефакта сети действия — ошибка до первого прогона, json не пишется."""
+
+    cfg = _live_world_config(tmp_path, target=0.15, channel="price")
+    shutil.rmtree(Path(cfg.ml.artifacts_root) / "action")
+
+    def _boom(*args: object, **kwargs: object) -> dict:
+        raise AssertionError("прогон не должен начинаться")
+
+    monkeypatch.setattr("simulator.policy_calibration.run_branch_live", _boom)
+    with pytest.raises(FileNotFoundError):
+        calibrate_live(cfg)

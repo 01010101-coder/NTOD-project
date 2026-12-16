@@ -210,10 +210,10 @@ def start_fill(
     сборка аргументов — в ``app/__main__.py``); записи и метрики пополняют лог
     прогрессивно — колбэк ``on_minute`` и writer сборщика метрик пишут сразу.
     ``branch`` — правило ветки реестра (change ``m6-worlds-ui``, design решение 1):
-    контурная фабрика строит контур до прогона (guard артефактов — исключение
-    до старта), движок получает ``contour.price`` и наблюдателей контура
-    (наблюдение — чистое чтение, логу оно мир не меняет); ``a-base`` и Эпоха
-    (``branch=None``) — прогон без политики. Тень не поднимается: прогнозы UI
+    контурная фабрика строит пару контуров до прогона (guard артефактов — исключение
+    до старта), движок получает ``price`` контура цены и ``price`` контура сигнала
+    как ``driver_signal_fn``; наблюдатели обоих контуров только читают мир.
+    ``a-base`` и Эпоха (``branch=None``) — прогон без политики. Тень не поднимается: прогнозы UI
     читает из БД мира. Поток не вмешивается в обслуживание: append-only списки
     и GIL делают одновременное чтение безопасным (design.md, решение 1 и риски).
     """
@@ -228,18 +228,30 @@ def start_fill(
             on_minute: Callable[[MinuteRecord], None] | None = log.append
             on_metrics_row = None
             if branch is not None and branch.contour_factory is not None:
-                contour = branch.contour_factory(cfg)
-                price_fn = contour.price
-                contour_bind = contour.bind  # локальная ссылка до построения движка
+                price_contour, signal_contour = branch.contour_factory(cfg)
+                price_fn = None if price_contour is None else price_contour.price
+                signal_fn = None if signal_contour is None else signal_contour.price
 
                 def on_minute_with_contour(record: MinuteRecord) -> None:
                     log.append(record)
-                    contour.on_minute(record)
+                    if price_contour is not None:
+                        price_contour.on_minute(record)
+                    if signal_contour is not None:
+                        signal_contour.on_minute(record)
+
+                def on_metrics_with_contour(row: object) -> None:
+                    if price_contour is not None:
+                        price_contour.on_metrics_row(row)
+                    if signal_contour is not None:
+                        signal_contour.on_metrics_row(row)
 
                 on_minute = on_minute_with_contour
-                on_metrics_row = contour.on_metrics_row
-                engine = Engine(cfg, seed=seed, price_fn=price_fn)
-                contour_bind(engine)  # поздняя привязка: тариф мира (m6-policy)
+                on_metrics_row = on_metrics_with_contour
+                engine = Engine(cfg, seed=seed, price_fn=price_fn, driver_signal_fn=signal_fn)
+                if price_contour is not None:
+                    price_contour.bind(engine)
+                if signal_contour is not None:
+                    signal_contour.bind(engine)
             else:
                 if branch is not None and branch.price_fn_factory is not None:
                     price_fn = branch.price_fn_factory(cfg)

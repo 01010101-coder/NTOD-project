@@ -1,6 +1,6 @@
 # Makefile проекта «taxi-demand-forecast» (веха M1, change m1-tooling).
 
-.PHONY: install test lint fmt sim serve accept-m2 epoch epoch-check world
+.PHONY: install test test-all lint fmt sim serve accept-m2 epoch epoch-check world
 
 # При отсутствии .venv — создать, затем установить пакет с dev-зависимостями;
 # повторный запуск в существующем окружении идемпотентен.
@@ -8,9 +8,14 @@ install:
 	test -d .venv || python3.11 -m venv .venv
 	.venv/bin/python -m pip install -e ".[dev]"
 
-# Тесты (pytest собирает их из tests/).
+# Тесты (pytest собирает их из tests/): параллельно (pytest-xdist), без
+# маркера slow — опции в pyproject.toml.
 test:
 	.venv/bin/python -m pytest
+
+# Полный набор, включая slow (сквозной `make world` на малом мире).
+test-all:
+	.venv/bin/python -m pytest -m ""
 
 # Линт: правила + проверка форматирования (падает при любом отклонении).
 lint:
@@ -51,14 +56,12 @@ epoch:
 		"from common.config import load_config; m = load_config('$(CONFIG)').ml; print(m.train_days + m.test_days)") \
 		--db $$(.venv/bin/python -c "from common.config import load_config; print(load_config('$(CONFIG)').ml.db)")
 
-# Сборка мира целиком по одному конфигу (change world-final-config, спека
-# build-tooling): эпоха (цель `epoch`) → обучение M3 MLP/LSTM → сети
-# планирования MLP/LSTM → δ-калибровка → калибровка порога сигнала → сетка
-# веток A/B/C/D → сводка plan-eval. Каждый шаг получает `--config $(CONFIG)`,
-# остановка на первой ошибке — штатное поведение make. Дефолт — финальный мир;
-# эталонный мир собирается как `make world CONFIG=config.yaml` (пути и каталоги
-# артефактов тогда прежние). Генерация веток — последовательная, не параллельная
-# (design: опыт e16, swap на 8 ГБ).
+# Сборка мира целиком по одному конфигу (change ml-action-model, спека
+# build-tooling): эпоха → M3 → планирование → эпоха исследования → сеть
+# действия → живая калибровка (включая ручку c ветки E) → сетка A–E →
+# plan-eval и action-eval. Каждый шаг получает `--config $(CONFIG)`,
+# остановка на первой ошибке — штатное поведение make. Дефолт — финальный мир.
+# Генерация веток — последовательная, не параллельная (design: опыт e16, swap на 8 ГБ).
 world: CONFIG ?= config.final.yaml
 world:
 	$(MAKE) epoch CONFIG=$(CONFIG)
@@ -66,12 +69,14 @@ world:
 	.venv/bin/python -m ml train --config $(CONFIG) --arch lstm
 	.venv/bin/python -m ml plan-train --config $(CONFIG) --model mlp
 	.venv/bin/python -m ml plan-train --config $(CONFIG) --model lstm
-	.venv/bin/python -m simulator.policy_calibration --config $(CONFIG)
-	.venv/bin/python -m simulator.policy_calibration --config $(CONFIG) --signal
+	.venv/bin/python -m simulator.exploration --config $(CONFIG)
+	.venv/bin/python -m ml action-train --config $(CONFIG)
+	.venv/bin/python -m simulator.policy_calibration --config $(CONFIG) --live
 	.venv/bin/python -m simulator.branches --config $(CONFIG) --all \
 		--days $$(.venv/bin/python -c \
 		"from common.config import load_config; m = load_config('$(CONFIG)').ml; print(m.train_days + m.test_days)")
 	.venv/bin/python -m ml plan-eval --config $(CONFIG)
+	.venv/bin/python -m ml action-eval --config $(CONFIG)
 
 # Контроль целостности эпохи (DoD §12 плана M3): md5 CSV-выгрузок trips и
 # zone_metrics_5min первых train_days дней data/m3_epoch.db против data/taxi.db;
