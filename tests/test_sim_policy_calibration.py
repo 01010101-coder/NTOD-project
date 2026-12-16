@@ -52,6 +52,7 @@ from simulator.policy_calibration import (
     fit_threshold,
     main,
     threshold_fire_fraction,
+    update_config_hybrid_threshold,
     update_config_shift,
     update_config_threshold,
 )
@@ -576,6 +577,7 @@ def test_calibrate_signal_writes_json(
     assert payload["horizon_min"] == cfg.policy.signal.horizon_min == 60
     assert payload["window_days"] == {"first_day": 2, "last_day": 2}
     assert set(payload["threshold"]) == {"mlp", "lstm"}
+    assert payload["hybrid_threshold"] == payload["threshold"]
     for family in ("mlp", "lstm"):
         entry = payload["families"][family]
         assert 0.0 <= entry["threshold"] <= 1.0
@@ -668,6 +670,43 @@ def test_update_config_threshold_missing_line_no_write(tmp_path: Path) -> None:
     assert config_path.read_bytes() == original
 
 
+def test_update_config_hybrid_threshold_touches_only_hybrid_line(tmp_path: Path) -> None:
+    """Правка меняет ровно строку ``threshold:`` подсекции ``policy.hybrid``."""
+
+    config_path = tmp_path / "config.yaml"
+    shutil.copy(REFERENCE_CONFIG, config_path)
+    before = config_path.read_text(encoding="utf-8").splitlines()
+    new_thresholds = {"mlp": 0.321, "lstm": 0.654}
+
+    update_config_hybrid_threshold(config_path, new_thresholds)
+
+    after = config_path.read_text(encoding="utf-8").splitlines()
+    assert len(after) == len(before)
+    changed = [i for i, (old, new) in enumerate(zip(before, after)) if old != new]
+    hybrid_start = next(i for i, line in enumerate(before) if line.startswith("  hybrid:"))
+    threshold_line = next(
+        i for i in range(hybrid_start, len(before)) if before[i].lstrip().startswith("threshold:")
+    )
+    assert changed == [threshold_line]
+    assert "threshold: {mlp: 0.321, lstm: 0.654}" in after[threshold_line]
+
+    loaded = load_config(config_path)
+    assert loaded.policy.hybrid.threshold["mlp"] == pytest.approx(0.321)
+    assert loaded.policy.hybrid.threshold["lstm"] == pytest.approx(0.654)
+    assert loaded.policy.signal.threshold == {"mlp": 0.5, "lstm": 0.5}
+
+
+def test_update_config_hybrid_threshold_missing_line_no_write(tmp_path: Path) -> None:
+    """Нет строки ``threshold:`` подсекции ``hybrid`` — ошибка без записи."""
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("policy:\n  signal:\n    threshold: {mlp: 0.5, lstm: 0.5}\n")
+    original = config_path.read_bytes()
+    with pytest.raises(ValueError, match="policy.hybrid"):
+        update_config_hybrid_threshold(config_path, {"mlp": 0.5, "lstm": 0.5})
+    assert config_path.read_bytes() == original
+
+
 def test_cli_signal_calibrates(
     pattern_db: Path,
     planning_artifacts_root: Path,
@@ -701,6 +740,12 @@ def test_cli_signal_calibrates(
     loaded = load_config(config_path)
     assert loaded.policy.signal.threshold["mlp"] == pytest.approx(payload["threshold"]["mlp"])
     assert loaded.policy.signal.threshold["lstm"] == pytest.approx(payload["threshold"]["lstm"])
+    assert loaded.policy.hybrid.threshold["mlp"] == pytest.approx(
+        payload["hybrid_threshold"]["mlp"]
+    )
+    assert loaded.policy.hybrid.threshold["lstm"] == pytest.approx(
+        payload["hybrid_threshold"]["lstm"]
+    )
 
     first = (json_root / "signal-calibration.json").read_bytes()
     assert main(args) == 0
@@ -1011,6 +1056,45 @@ def _write_live_cli_config(path: Path, cfg: AppConfig) -> None:
     path.write_text("\n".join(patched) + "\n", encoding="utf-8")
 
 
+def test_calibrate_live_hybrid_thresholds_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Живая калибровка подбирает пороги гибридного сигнала к тому же бюджету."""
+
+    _patch_live_predictors(monkeypatch)
+    cfg = _live_world_config(tmp_path, target=0.20, channel="price")
+    _policy_payload, signal_payload = calibrate_live(cfg)
+    assert set(signal_payload["hybrid_threshold"]) == {"mlp", "lstm"}
+    assert signal_payload["hybrid_target_fire_rate"] == pytest.approx(0.20)
+    assert set(signal_payload["hybrid_families"]) == {"mlp", "lstm"}
+    for family in ("mlp", "lstm"):
+        entry = signal_payload["hybrid_families"][family]
+        assert entry["threshold"] == pytest.approx(signal_payload["hybrid_threshold"][family])
+        assert abs(entry["fire_rate"] - signal_payload["hybrid_target_fire_rate"]) <= (
+            cfg.policy.live_calibration.tolerance
+        )
+        assert entry["target_reached"] is True
+        family_trace = [row for row in signal_payload["hybrid_trace"] if row["family"] == family]
+        assert 1 <= len(family_trace) <= cfg.policy.live_calibration.max_iter
+
+
+def test_calibrate_live_hybrid_target_from_reactive_in_price_channel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """В канале price цель гибридного сигнала берётся из зонда B в heatmap."""
+
+    _patch_live_predictors(monkeypatch)
+    cfg = _live_world_config(tmp_path, target="reactive", channel="price")
+    _policy_payload, signal_payload = calibrate_live(cfg)
+    assert signal_payload["target_fire_rate"] is None
+    assert signal_payload["reactive_fire_rate"] is None
+    assert 0.0 <= signal_payload["hybrid_target_fire_rate"] <= 1.0
+    for family in ("mlp", "lstm"):
+        entry = signal_payload["hybrid_families"][family]
+        assert 0.0 <= entry["fire_rate"] <= 1.0
+        assert entry["price_fire_rate"] is not None
+
+
 def test_cli_live_writes_json_and_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """CLI ``--live``: exit 0, json mode=live, конфиг обновлён точечно, повтор идентичен."""
 
@@ -1031,8 +1115,8 @@ def test_cli_live_writes_json_and_config(tmp_path: Path, monkeypatch: pytest.Mon
     assert "window_covers_train_days" in first_policy
     updated = config_path.read_text(encoding="utf-8")
     assert updated != original
-    # Остальной YAML — те же строки: сравниваем без строки shift.
-    skipped = ("shift:",)
+    # Остальной YAML — те же строки: сравниваем без калибруемых строк.
+    skipped = ("shift:", "threshold:")
     orig_lines = [line for line in original.splitlines() if not line.strip().startswith(skipped)]
     new_lines = [line for line in updated.splitlines() if not line.strip().startswith(skipped)]
     assert orig_lines == new_lines
@@ -1040,6 +1124,13 @@ def test_cli_live_writes_json_and_config(tmp_path: Path, monkeypatch: pytest.Mon
     assert set(first_signal["families"]) == {"mlp", "lstm"}
     assert {row["family"] for row in first_policy["trace"]} == {"mlp", "lstm"}
     assert all(row["family"] != "action" for row in first_policy["trace"] + first_signal["trace"])
+    loaded = load_config(config_path)
+    assert loaded.policy.hybrid.threshold["mlp"] == pytest.approx(
+        first_signal["hybrid_threshold"]["mlp"]
+    )
+    assert loaded.policy.hybrid.threshold["lstm"] == pytest.approx(
+        first_signal["hybrid_threshold"]["lstm"]
+    )
 
     config_path.write_text(original, encoding="utf-8")
     rc_again = main(["--config", str(config_path), "--live"])

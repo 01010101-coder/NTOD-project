@@ -17,6 +17,7 @@ import sqlite3
 import subprocess
 import sys
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -432,12 +433,21 @@ def _policy_world_config() -> AppConfig:
 def test_registry_contains_policy_branches():
     """Реестр: ровно A–D; b-reactive/c-mlp/d-lstm — контурные, a-base — без политики."""
 
-    assert list(BRANCHES) == ["a-base", "b-reactive", "c-mlp", "d-lstm"]
+    assert list(BRANCHES) == [
+        "a-base",
+        "b-reactive",
+        "c-mlp",
+        "d-lstm",
+        "f-hybrid-mlp",
+        "g-hybrid-lstm",
+    ]
     assert BRANCHES["a-base"].price_fn_factory is None
     assert BRANCHES["a-base"].contour_factory is None
-    for name in ("b-reactive", "c-mlp", "d-lstm"):
+    for name in ("b-reactive", "c-mlp", "d-lstm", "f-hybrid-mlp", "g-hybrid-lstm"):
         assert BRANCHES[name].contour_factory is not None
         assert BRANCHES[name].price_fn_factory is None
+    assert BRANCHES["f-hybrid-mlp"].channel_override == "both"
+    assert BRANCHES["g-hybrid-lstm"].channel_override == "both"
 
 
 def test_generate_branch_b_reactive(tmp_path):
@@ -807,6 +817,55 @@ def test_null_trip_writer_same_summary(tmp_path: Path) -> None:
     sqlite_summary = Engine(cfg, seed=SEED).run(1, SqliteTripWriter(conn))
     null_summary = Engine(cfg, seed=SEED).run(1, NullTripWriter())
     assert replace(null_summary, wall_sec=0.0) == replace(sqlite_summary, wall_sec=0.0)
+
+
+@pytest.mark.parametrize(("branch", "family"), [("f-hybrid-mlp", "mlp"), ("g-hybrid-lstm", "lstm")])
+def test_generate_branch_hybrid_combines_both_levers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, branch: str, family: str
+) -> None:
+    """Гибрид F/G: реактивная цена B + сигнал планирования своего семейства всегда."""
+
+    class _HighPlanningPredictor:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return
+
+        def predict(self, zone_id: int, ts: datetime) -> float:
+            return 1.0
+
+    monkeypatch.setattr("simulator.policy.PlanningPredictor", _HighPlanningPredictor)
+    cfg = _policy_world_config()
+    assert cfg.policy.channel == "price"  # канал конфига не отключает гибридные рычаги
+    db = tmp_path / f"{branch}.db"
+    summary = generate_branch(branch, cfg, seed=SEED, days=2, db_path=str(db), shadow=False)
+    assert summary is not None
+    meta = _meta(db)
+    assert meta["channel"] == "both"
+    assert meta["price_fire_rate"] > 0  # реактивная цена ветки B срабатывала
+    assert meta["signal_fire_rate"] > 0  # сигнал планирования семейства срабатывал
+
+
+@pytest.mark.parametrize(("branch", "family"), [("f-hybrid-mlp", "mlp"), ("g-hybrid-lstm", "lstm")])
+def test_hybrid_branch_requires_planning_artifact(tmp_path: Path, branch: str, family: str) -> None:
+    """Нет артефакта планирования семейства — guard до прогона для гибридной ветки."""
+
+    base = _policy_world_config()
+    cfg = base.model_copy(
+        update={
+            "ml": base.ml.model_copy(
+                update={"planning": PlanningCfg(artifacts_root=str(tmp_path / "no-planning"))}
+            )
+        }
+    )
+    db = tmp_path / f"{branch}.db"
+    with pytest.raises(FileNotFoundError, match=family):
+        generate_branch(branch, cfg, seed=SEED, days=2, db_path=str(db), shadow=False)
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM trips").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM zone_metrics_5min").fetchone()[0] == 0
+    finally:
+        conn.close()
+    assert not (tmp_path / f"{branch}.meta.json").exists()
 
 
 def test_run_branch_live_matches_generate_branch_fire_rate(tmp_path: Path) -> None:

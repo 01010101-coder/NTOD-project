@@ -112,6 +112,7 @@ def _write_config(tmp_path: Path, *, ml_db: Path | None = None) -> Path:
             # Строки flow-формата: калибровки правят их точечно, сохраняя отступы.
             "shift": {"mlp": 0.0, "lstm": 0.0},
             "signal": {"threshold": {"mlp": 0.5, "lstm": 0.5}},
+            "hybrid": {"threshold": {"mlp": 0.5, "lstm": 0.5}},
             "live_calibration": {
                 "target": 0.12,
                 "tolerance": 0.05,
@@ -166,10 +167,18 @@ def test_make_world_small_end_to_end(tmp_path: Path) -> None:
     assert signal_json["mode"] == "live"
     assert set(policy_json["families"]) == {"mlp", "lstm"}
     assert set(signal_json["families"]) == {"mlp", "lstm"}
+    assert set(signal_json["hybrid_threshold"]) == {"mlp", "lstm"}
     assert not (root / "action_epoch.db").exists()
     assert not (root / "action_epoch.episodes.csv").exists()
     assert not (root / "artifacts" / "action").exists()
-    for branch in ("a-base", "b-reactive", "c-mlp", "d-lstm"):
+    for branch in (
+        "a-base",
+        "b-reactive",
+        "c-mlp",
+        "d-lstm",
+        "f-hybrid-mlp",
+        "g-hybrid-lstm",
+    ):
         assert (root / "worlds" / f"{branch}.db").is_file()
         assert (root / "worlds" / f"{branch}.meta.json").is_file()
     assert not (root / "worlds" / "e-action.db").exists()
