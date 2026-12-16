@@ -23,6 +23,11 @@ Change ``m6-worlds-ui`` добавляет реестр миров: мир «Э�
 из БД мира, design решение 1), активный мир переключается REST
 ``POST /api/worlds/{name}/switch`` (WS-сессии получают ``state``+``snapshot``
 нового мира), тень-прогнозы мира отдаёт ``GET /api/worlds/{name}/forecasts``.
+
+Change ``web-kpi-whatif`` добавляет ``GET /api/ml/planning`` (секция
+планирования 60/120 мин в «Лаборатории»: таблица ``plan-eval`` и артефакты
+``ml.planning.artifacts_root``) и ``POST /api/whatif`` (однодневный шок-тест
+вкладки «Город» без записи в БД и без зависимости от ветки E).
 """
 
 import asyncio
@@ -43,7 +48,9 @@ from starlette.websockets import WebSocketState
 
 from app.compare import build_compare
 from app.paths import build_routes
+from app.planning_eval import build_planning, planning_signature
 from app.replay import FillRun, ReplayLog, snapshot_at, start_fill
+from app.whatif import WhatIfError, WhatIfParams, run_whatif
 from common.config import AppConfig
 from common.timeutil import from_iso, to_iso
 from ml.dataset import DeficitRule, deficit_label
@@ -693,6 +700,9 @@ def create_app(
     # Кэш сравнения веток (change m6-compare-tab, design решение 7): ответ
     # считается при первом запросе, ключ — сигнатуры файлов БД всех веток.
     compare_cache: dict[str, Any] = {"key": None, "value": None}
+    # Кэш секции планирования (change web-kpi-whatif): таблица plan-eval
+    # считается по БД эпохи и артефактам planning, ключ — их сигнатуры.
+    planning_cache: dict[str, Any] = {"key": None, "value": None}
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -987,6 +997,41 @@ def create_app(
             compare_cache["value"] = build_compare(cfg, worlds_dir)
             compare_cache["key"] = key
         return compare_cache["value"]
+
+    # ── Планирование и what-if (change web-kpi-whatif) ──
+
+    @app.get("/api/ml/planning")
+    def api_ml_planning() -> dict:
+        """Метрики горизонтов планирования (60/120 мин) и артефакты planning.
+
+        Ответ собирает :func:`app.planning_eval.build_planning`: строки таблицы
+        ``plan-eval`` (модели × горизонты ``ml.planning.horizons_min`` с AP,
+        ROC-AUC и долей вреда топ-15 %) и метаданные свежайших артефактов
+        ``mlp``/``lstm`` из ``ml.planning.artifacts_root``. Нет БД/артефактов —
+        код 200 с пустыми структурами и причиной в ``evaluation_error``.
+        Кэш — по сигнатурам БД эпохи и файлов артефактов.
+        """
+
+        key = planning_signature(cfg)
+        if planning_cache["value"] is None or planning_cache["key"] != key:
+            planning_cache["value"] = build_planning(cfg)
+            planning_cache["key"] = key
+        return planning_cache["value"]
+
+    @app.post("/api/whatif")
+    def api_whatif(params: WhatIfParams) -> dict:
+        """Короткий однодневный what-if / шок-тест вкладки «Город».
+
+        Тело — параметры :class:`app.whatif.WhatIfParams`: дождь, зона и
+        множитель шока спроса, режим и порог политики. Прогон синхронный, без
+        записи в БД/артефакты; неизвестная зона шока — 422. Ветка E и
+        артефакты действия не используются.
+        """
+
+        try:
+            return run_whatif(cfg, params, seed=seed)
+        except WhatIfError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     # ── Реестр миров (change m6-worlds-ui, design решения 1–4) ──
     def world_db(name: str) -> Path | None:

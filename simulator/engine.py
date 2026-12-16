@@ -159,6 +159,7 @@ class Engine:
         seed: int | None = None,
         price_fn: Callable[[int, datetime], float] | None = None,
         driver_signal_fn: Callable[[int, datetime], float] | None = None,
+        demand_mult_fn: Callable[[int, datetime], float] | None = None,
     ) -> None:
         """Собрать мир по конфигу: четыре rng-потока (§3 плана M5+M6), среда, парк, швы.
 
@@ -178,7 +179,10 @@ class Engine:
         множитель тарифа зон, розыгрыши среды и шоков продолжаются.
         ``driver_signal_fn`` — шов сигнала водителям (change
         ``world-elastic-supply``): ``None`` — сигнал равен фактическому тарифу
-        зоны на минуту.
+        зоны на минуту. ``demand_mult_fn`` — шов детерминированного шока спроса
+        зоны (what-if вкладки «Город»): ``None`` — множитель 1.0, поведение
+        побитово прежнее; явная функция домножает λ спавна зоны на минуту и
+        rng не тратит.
 
         При ``drivers.callout.enabled`` парк — ``drivers.count + callout.part``:
         штатные ``[0, count)`` живут по сменам, подработчики ``[count, count +
@@ -195,6 +199,7 @@ class Engine:
         self._rng_shock = np.random.default_rng(shock_seq)  # шоки спроса (шаг 1)
         self._price_fn = price_fn
         self._driver_signal_fn = driver_signal_fn
+        self._demand_mult_fn = demand_mult_fn
         self._city = build_city(cfg)
         self._env = WorldEnv(cfg, self._rng_env, self._rng_shock)
         self._callout = cfg.drivers.callout
@@ -663,6 +668,16 @@ class Engine:
                 shock_mult_by_zone = np.array(
                     [self._env.demand_factor(zone.id, t) for zone in self._city.zones],
                     dtype=float,
+                )
+            # Шов what-if: детерминированный шок спроса выбранной зоны поверх
+            # случайных шоков среды (при них — произведение, иначе сам вектор).
+            if self._demand_mult_fn is not None:
+                extra_mult = np.array(
+                    [self._demand_mult_fn(zone.id, t) for zone in self._city.zones],
+                    dtype=float,
+                )
+                shock_mult_by_zone = (
+                    extra_mult if shock_mult_by_zone is None else shock_mult_by_zone * extra_mult
                 )
             # Шаг 1а: поминутное накопление среды каждой зоны (design, решение 3).
             is_rain = self._env.is_rain(t)

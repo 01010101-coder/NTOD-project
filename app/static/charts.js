@@ -434,8 +434,12 @@
     }
     if (xMax === xMin) xMax = xMin + 1;
     if (yMax === yMin) {
-      yMax += 1;
-      yMin -= 1;
+      if (yMax === 0) {
+        yMax = 1;
+      } else {
+        yMax += 1;
+        yMin -= 1;
+      }
     }
     const yPad = (yMax - yMin) * 0.08;
     yMin -= yPad;
