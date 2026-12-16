@@ -790,6 +790,48 @@ def test_policy_channel_and_signal_reference_config_equals_defaults() -> None:
     cfg = load_config(REFERENCE_CONFIG)
     assert cfg.policy.channel == "price"
     assert cfg.policy.signal == SignalCfg()
+    assert cfg.policy.hybrid.threshold == {"mlp": 0.5, "lstm": 0.5}
+
+
+# --- Подсекция policy.hybrid (change hybrid-policy) -------------------------
+
+
+def test_policy_hybrid_defaults(tmp_path: Path) -> None:
+    """Конфиг без ``policy.hybrid`` грузится: пороги по семействам — дефолты."""
+
+    assert AppConfig().policy.hybrid.threshold == {"mlp": 0.5, "lstm": 0.5}
+    path = tmp_path / "config.yaml"
+    path.write_text("policy:\n  horizon_min: 15\n", encoding="utf-8")
+    loaded = load_config(path)
+    assert loaded.policy.hybrid.threshold == {"mlp": 0.5, "lstm": 0.5}
+
+
+def test_policy_hybrid_partial_and_reference() -> None:
+    """Частичная подсекция сохраняет заданные пороги; эталон равен дефолтам."""
+
+    cfg = AppConfig.model_validate({"policy": {"hybrid": {"threshold": {"mlp": 0.73}}}})
+    assert cfg.policy.hybrid.threshold == {"mlp": 0.73}
+    assert load_config(REFERENCE_CONFIG).policy.hybrid.threshold == {
+        "mlp": 0.5,
+        "lstm": 0.5,
+    }
+    final = load_config(REFERENCE_CONFIG.parent / "config.final.yaml")
+    assert final.policy.hybrid.threshold == {"mlp": 0.5, "lstm": 0.5}
+
+
+@pytest.mark.parametrize(
+    ("payload", "key_path"),
+    [
+        ({"threshold": {"mlp": 1.2}}, "policy.hybrid.threshold"),
+        ({"threshold": {"lstm": -0.1}}, "policy.hybrid.threshold"),
+        ({"thresholds": {"mlp": 0.5}}, "policy.hybrid.thresholds"),
+    ],
+)
+def test_policy_hybrid_invalid_rejected(payload: dict, key_path: str) -> None:
+    """Порог вне [0, 1] и неизвестный ключ отклоняются с путём до ключа."""
+
+    with pytest.raises(ValidationError, match=key_path.replace(".", r"\.")):
+        AppConfig.model_validate({"policy": {"hybrid": payload}})
 
 
 # --- Живая калибровка policy.live_calibration (change policy-live-calibration)

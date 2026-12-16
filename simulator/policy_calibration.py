@@ -75,7 +75,7 @@ from ml.planning import (
     planning_targets,
     predict_planning_windows,
 )
-from simulator.branches import run_branch_live
+from simulator.branches import HYBRID_BRANCHES, run_branch_live
 from simulator.exploration import signal_threshold
 from simulator.policy import effective_prob
 
@@ -377,6 +377,9 @@ def fit_live(
 
 _LIVE_BRANCH = {"mlp": "c-mlp", "lstm": "d-lstm"}
 """Ветки сетки, на которых крутится живой поиск по семейству."""
+
+_HYBRID_BRANCH = {family: branch for branch, family in HYBRID_BRANCHES.items()}
+"""Гибридные ветки для живого поиска порога сигнала по семейству."""
 
 
 class _ValProbs(NamedTuple):
@@ -688,6 +691,7 @@ def _signal_payload(
         "mode": "offline",
         "threshold": thresholds,
         "families": families,
+        "hybrid_threshold": {family: thresholds[family] for family in FAMILIES},
         "target_fire_rate": target,
         "tolerance": TOLERANCE,
         "window_days": {"first_day": collected.first_day, "last_day": collected.last_day},
@@ -784,42 +788,86 @@ def update_config_shift(config_path: str | Path, shift: Mapping[str, float]) -> 
     path.write_text(new_text, encoding="utf-8")
 
 
-def _replace_threshold_line(text: str, thresholds: Mapping[str, float]) -> str:
-    """Точечная замена строки ``threshold:`` подсекции ``policy.signal``.
+def _replace_subsection_mapping_line(
+    text: str,
+    *,
+    subsection: str,
+    values: Mapping[str, float],
+    value_label: str,
+) -> str:
+    """Точечно заменить flow-строку ``threshold:`` внутри подсекции ``policy.<name>``.
 
     Меняются только значения ключей внутри flow-отображения: отступ, порядок
     ключей и хвостовой комментарий сохраняются, остальной файл не трогается.
-    Строка не найдена или в ``thresholds`` нет значения для ключа строки —
+    Строка не найдена или в ``values`` нет значения для ключа строки —
     ``ValueError`` без записи (чинится руками).
     """
 
     lines = text.splitlines(keepends=True)
     section: str | None = None
+    block_indent: int | None = None
     for i, line in enumerate(lines):
         stripped = line.rstrip("\r\n")
         top = _SECTION_RE.match(stripped)
-        if top:
+        if top and not stripped.startswith((" ", "\t")):
             section = top.group(1)
+            block_indent = None
             continue
         if section != "policy":
+            continue
+        indent = len(stripped) - len(stripped.lstrip(" \t"))
+        body = stripped.strip()
+        if block_indent is None:
+            if body.startswith(f"{subsection}:"):
+                block_indent = indent
+            continue
+        if body and indent <= block_indent:
+            block_indent = None
+            if body.startswith(f"{subsection}:"):
+                block_indent = indent
             continue
         matched = _THRESHOLD_LINE_RE.match(stripped)
         if matched is None:
             continue
         keys = _SHIFT_KEY_RE.findall(matched.group("body"))
         if not keys:
-            raise ValueError("строка 'threshold:' подсекции 'policy.signal' не содержит семейств")
-        missing = [key for key in keys if key not in thresholds]
+            raise ValueError(
+                f"строка 'threshold:' подсекции 'policy.{subsection}' не содержит семейств"
+            )
+        missing = [key for key in keys if key not in values]
         if missing:
             raise ValueError(
-                f"нет порогов для семейств {missing} — калибровка возвращает {sorted(thresholds)}"
+                f"нет {value_label} для семейств {missing} — калибровка возвращает {sorted(values)}"
             )
-        new_body = ", ".join(f"{key}: {float(thresholds[key]):.3f}" for key in keys)
+        new_body = ", ".join(f"{key}: {float(values[key]):.3f}" for key in keys)
         eol = line[len(stripped) :]
         lines[i] = f"{matched.group('indent')}threshold: {{{new_body}}}{matched.group('tail')}{eol}"
         return "".join(lines)
     raise ValueError(
-        "строка 'threshold:' в секции 'policy.signal' не найдена — обновите config.yaml вручную"
+        f"строка 'threshold:' в секции 'policy.{subsection}' не найдена —"
+        " обновите config.yaml вручную"
+    )
+
+
+def _replace_threshold_line(text: str, thresholds: Mapping[str, float]) -> str:
+    """Точечная замена строки ``threshold:`` подсекции ``policy.signal``."""
+
+    return _replace_subsection_mapping_line(
+        text,
+        subsection="signal",
+        values=thresholds,
+        value_label="порогов",
+    )
+
+
+def _replace_hybrid_threshold_line(text: str, thresholds: Mapping[str, float]) -> str:
+    """Точечная замена строки ``threshold:`` подсекции ``policy.hybrid``."""
+
+    return _replace_subsection_mapping_line(
+        text,
+        subsection="hybrid",
+        values=thresholds,
+        value_label="порогов",
     )
 
 
@@ -916,6 +964,20 @@ def update_config_threshold(config_path: str | Path, thresholds: Mapping[str, fl
     path.write_text(new_text, encoding="utf-8")
 
 
+def update_config_hybrid_threshold(
+    config_path: str | Path, thresholds: Mapping[str, float]
+) -> None:
+    """Обновить ``policy.hybrid.threshold`` конфига подобранными порогами.
+
+    Точечная правка текста (комментарии эталона сохраняются); при отсутствии
+    строки ``threshold:`` подсекции ``hybrid`` исключение поднимается до записи.
+    """
+
+    path = Path(config_path)
+    new_text = _replace_hybrid_threshold_line(path.read_text(encoding="utf-8"), thresholds)
+    path.write_text(new_text, encoding="utf-8")
+
+
 def _live_window(cfg: AppConfig) -> tuple[int, int, datetime, bool]:
     """Калибровочное окно: дни, граница активации, признак захвата train-дней."""
 
@@ -938,10 +1000,11 @@ def _guard_live_artifacts(cfg: AppConfig) -> dict[str, Path]:
         root = Path(cfg.ml.artifacts_root)
         for family in FAMILIES:
             dirs[family] = latest_artifact_dir(root, family)
-    if channel in ("heatmap", "both"):
-        root = Path(cfg.ml.planning.artifacts_root)
-        for family in FAMILIES:
-            latest_planning_artifact_dir(root, family)
+    # Гибридные ветки всегда включают проактивный сигнал — артефакты
+    # планирования обоих семейств обязательны до первого прогона.
+    planning_root = Path(cfg.ml.planning.artifacts_root)
+    for family in FAMILIES:
+        latest_planning_artifact_dir(planning_root, family)
     if channel in ("price", "both"):
         dirs["action"] = latest_artifact_dir(Path(cfg.ml.artifacts_root) / "action", "mlp")
     return dirs
@@ -978,6 +1041,22 @@ def _with_threshold(cfg: AppConfig, family: str, threshold: float) -> AppConfig:
     thresholds[family] = threshold
     signal = cfg.policy.signal.model_copy(update={"threshold": thresholds})
     return cfg.model_copy(update={"policy": cfg.policy.model_copy(update={"signal": signal})})
+
+
+def _with_hybrid_threshold(cfg: AppConfig, family: str, threshold: float) -> AppConfig:
+    """Копия конфига с порогом сигнала гибридной ветки семейства ``family``."""
+
+    thresholds = dict(cfg.policy.hybrid.threshold)
+    thresholds[family] = threshold
+    hybrid = cfg.policy.hybrid.model_copy(update={"threshold": thresholds})
+    return cfg.model_copy(update={"policy": cfg.policy.model_copy(update={"hybrid": hybrid})})
+
+
+def _with_channel(cfg: AppConfig, channel: str) -> AppConfig:
+    """Копия конфига с другим ``policy.channel`` (зонд реактивного сигнала B)."""
+
+    policy = cfg.policy.model_copy(update={"channel": channel})
+    return cfg.model_copy(update={"policy": policy})
 
 
 def calibrate_live(cfg: AppConfig) -> tuple[dict, dict]:
@@ -1022,13 +1101,32 @@ def calibrate_live(cfg: AppConfig) -> tuple[dict, dict]:
     if need_signal and signal_target is None:
         raise ValueError("цель reactive: у ветки B нет доли срабатываний сигнала")
 
+    # Цель порога гибридного сигнала: живая доля реактивного сигнала B в том
+    # же окне (для target: reactive) или заданное число. В канале price ветка
+    # B не строит контур сигнала — зондируем его в канале heatmap тем же миром.
+    hybrid_signal_target: float | None
+    if b_rates is not None and b_rates["signal_fire_rate"] is not None:
+        hybrid_signal_target = float(b_rates["signal_fire_rate"])
+    elif b_rates is not None:
+        print("live-calibration: probe b-reactive signal", flush=True)
+        heat_rates = run_branch_live(
+            "b-reactive", _with_channel(cfg, "heatmap"), days=days, activation=activation
+        )
+        hybrid_signal_target = float(heat_rates["signal_fire_rate"])
+    else:
+        hybrid_signal_target = float(signal_target)
+    if hybrid_signal_target is None:
+        raise ValueError("цель reactive: у ветки B нет доли срабатываний сигнала")
+
     working = cfg
     shifts = dict(cfg.policy.shift)
     thresholds = dict(cfg.policy.signal.threshold)
+    hybrid_thresholds = dict(cfg.policy.hybrid.threshold)
     action_cost = cfg.policy.action.cost
     action_threshold = cfg.policy.action.signal_threshold
     trace: list[dict] = []
     verified: dict[str, dict] = {}
+    verified_hybrid: dict[str, dict] = {}
     verified_action = {"price_fire_rate": None, "signal_fire_rate": None}
 
     def append_trace(round_i: int, channel_name: str, family: str, fit: LiveFit) -> None:
@@ -1103,6 +1201,23 @@ def calibrate_live(cfg: AppConfig) -> tuple[dict, dict]:
         )
         return float(rates["signal_fire_rate"])
 
+    def evaluate_hybrid_signal(family: str, threshold: float) -> float:
+        print(
+            f"live-eval: hybrid_signal family={family} threshold={threshold:.3f}",
+            flush=True,
+        )
+        rates = run_branch_live(
+            _HYBRID_BRANCH[family],
+            _with_hybrid_threshold(working, family, threshold),
+            days=days,
+            activation=activation,
+        )
+        print(
+            f"live-eval: hybrid_signal family={family} rate={rates['signal_fire_rate']}",
+            flush=True,
+        )
+        return float(rates["signal_fire_rate"])
+
     for round_i in range(1, live.max_rounds + 1):
         if need_signal:
             for family in FAMILIES:
@@ -1162,6 +1277,22 @@ def calibrate_live(cfg: AppConfig) -> tuple[dict, dict]:
             action_threshold = round(fit.value, 3)
             working = _with_action_threshold(working, action_threshold)
             append_trace(round_i, "signal", "action", fit)
+        # Гибридные ветки всегда имеют оба рычага: подбираем порог их сигнала
+        # к тому же бюджету, что и остальные контуры сигнала.
+        for family in FAMILIES:
+            fit = fit_live(
+                partial(evaluate_hybrid_signal, family),
+                lo=0.0,
+                hi=1.0,
+                start=working.policy.hybrid.threshold[family],
+                target=float(hybrid_signal_target),
+                tolerance=live.tolerance,
+                max_iter=live.max_iter,
+                increasing=False,
+            )
+            hybrid_thresholds[family] = round(fit.value, 3)
+            working = _with_hybrid_threshold(working, family, hybrid_thresholds[family])
+            append_trace(round_i, "hybrid_signal", family, fit)
 
         all_ok = True
         for family in FAMILIES:
@@ -1193,15 +1324,39 @@ def calibrate_live(cfg: AppConfig) -> tuple[dict, dict]:
             > live.tolerance
         ):
             all_ok = False
+        for family in FAMILIES:
+            verified_hybrid[family] = run_branch_live(
+                _HYBRID_BRANCH[family], working, days=days, activation=activation
+            )
+            hybrid_rate = verified_hybrid[family]["signal_fire_rate"]
+            if (
+                hybrid_rate is None
+                or abs(float(hybrid_rate) - hybrid_signal_target) > live.tolerance
+            ):
+                all_ok = False
         if all_ok:
             break
 
     window = {"first_day": first_day, "last_day": last_day}
     policy_families = {}
     signal_families = {}
+    hybrid_families = {}
     for family in FAMILIES:
         price_rate = verified[family]["price_fire_rate"]
         signal_rate = verified[family]["signal_fire_rate"]
+        hybrid_rate = verified_hybrid[family]["signal_fire_rate"]
+        hybrid_price_rate = verified_hybrid[family]["price_fire_rate"]
+        hybrid_families[family] = {
+            "threshold": hybrid_thresholds[family],
+            "fire_rate": None if hybrid_rate is None else round(float(hybrid_rate), 6),
+            "price_fire_rate": (
+                None if hybrid_price_rate is None else round(float(hybrid_price_rate), 6)
+            ),
+            "target_reached": bool(
+                hybrid_rate is not None
+                and abs(float(hybrid_rate) - hybrid_signal_target) <= live.tolerance
+            ),
+        }
         policy_families[family] = {
             "delta": shifts[family],
             "fire_rate": None if price_rate is None else round(float(price_rate), 6),
@@ -1265,7 +1420,11 @@ def calibrate_live(cfg: AppConfig) -> tuple[dict, dict]:
         "reactive_fire_rate": None if b_rates is None else b_rates["signal_fire_rate"],
         "threshold": {family: thresholds[family] for family in FAMILIES},
         "families": signal_families,
+        "hybrid_target_fire_rate": hybrid_signal_target,
+        "hybrid_threshold": {family: hybrid_thresholds[family] for family in FAMILIES},
+        "hybrid_families": hybrid_families,
         "trace": [row for row in trace if row["channel"] == "signal"],
+        "hybrid_trace": [row for row in trace if row["channel"] == "hybrid_signal"],
         "window_days": window,
         "window_covers_train_days": covers_train,
         "tolerance": live.tolerance,
@@ -1346,9 +1505,9 @@ def _signal_main(args: argparse.Namespace) -> int:
         )
         # Preflight правки конфига до всякой записи: нет строки — ошибка без json.
         config_path = Path(args.config)
-        new_text = _replace_threshold_line(
-            config_path.read_text(encoding="utf-8"), payload["threshold"]
-        )
+        source = config_path.read_text(encoding="utf-8")
+        new_text = _replace_threshold_line(source, payload["threshold"])
+        new_text = _replace_hybrid_threshold_line(new_text, payload["hybrid_threshold"])
         json_path = _write_signal_json(payload, _resolve_root(cfg, args.artifacts_root))
         config_path.write_text(new_text, encoding="utf-8")
     except (FileNotFoundError, ValueError) as exc:
@@ -1383,6 +1542,7 @@ def _live_main(args: argparse.Namespace) -> int:
             text = _replace_shift_line(text, cfg.policy.shift)
         if channel in ("heatmap", "both"):
             text = _replace_threshold_line(text, cfg.policy.signal.threshold)
+        text = _replace_hybrid_threshold_line(text, cfg.policy.hybrid.threshold)
         text = _replace_action_lines(
             text, cfg.policy.action.cost, cfg.policy.action.signal_threshold
         )
@@ -1395,6 +1555,7 @@ def _live_main(args: argparse.Namespace) -> int:
             text = config_path.read_text(encoding="utf-8")
         if channel in ("heatmap", "both"):
             text = _replace_threshold_line(text, signal_payload["threshold"])
+        text = _replace_hybrid_threshold_line(text, signal_payload["hybrid_threshold"])
         action_entry = policy_payload["families"]["action"]
         signal_entry = signal_payload["families"]["action"]
         text = _replace_action_lines(text, action_entry["cost"], signal_entry["threshold"])
@@ -1408,13 +1569,17 @@ def _live_main(args: argparse.Namespace) -> int:
     for family in FAMILIES:
         price_entry = policy_payload["families"][family]
         signal_entry = signal_payload["families"][family]
+        hybrid_entry = signal_payload["hybrid_families"][family]
         print(
             f"live-calibration: family={family} delta={price_entry['delta']:.3f}"
             f" price_rate={price_entry['fire_rate']}"
             f" threshold={signal_entry['threshold']:.3f}"
             f" signal_rate={signal_entry['fire_rate']}"
+            f" hybrid_threshold={hybrid_entry['threshold']:.3f}"
+            f" hybrid_signal_rate={hybrid_entry['fire_rate']}"
             f" price_reached={'yes' if price_entry['target_reached'] else 'no'}"
             f" signal_reached={'yes' if signal_entry['target_reached'] else 'no'}"
+            f" hybrid_reached={'yes' if hybrid_entry['target_reached'] else 'no'}"
         )
     print(f"live-calibration: json={json_path} signal_json={signal_json} config={args.config}")
     return 0

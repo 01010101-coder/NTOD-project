@@ -237,8 +237,16 @@
     }
   };
 
-  // Сегмент миров в шапке: «Эпоха · A · B · C · D», подсказка — метка политики.
-  const WORLD_SHORT = { 'a-base': 'A', 'b-reactive': 'B', 'c-mlp': 'C', 'd-lstm': 'D', 'e-action': 'E' };
+  // Сегмент миров в шапке: «Эпоха · A · B · C · D · F · G», подсказка — метка политики.
+  const WORLD_SHORT = {
+    'a-base': 'A',
+    'b-reactive': 'B',
+    'c-mlp': 'C',
+    'd-lstm': 'D',
+    'e-action': 'E',
+    'f-hybrid-mlp': 'F',
+    'g-hybrid-lstm': 'G',
+  };
   // Подсказки к кнопкам миров: зачем каждый нужен (а не технические метки веток).
   const WORLD_HINTS = {
     epoch:
@@ -249,6 +257,10 @@
     'c-mlp': 'C — тариф ступенями ×1.15 / ×1.30 / ×1.50 по прогнозу MLP (дни 31–37)',
     'd-lstm': 'D — тариф ступенями ×1.15 / ×1.30 / ×1.50 по прогнозу LSTM (дни 31–37)',
     'e-action': 'E — тариф по сети действия, удержание 30 мин (дни 31–37)',
+    'f-hybrid-mlp':
+      'F — гибрид: реактивная цена ×1.30 + сигнал водителям по прогнозу планирования MLP (дни 31–37)',
+    'g-hybrid-lstm':
+      'G — гибрид: реактивная цена ×1.30 + сигнал водителям по прогнозу планирования LSTM (дни 31–37)',
   };
   const renderWorldSeg = () => {
     const seg = document.getElementById('world-seg');
@@ -1115,6 +1127,8 @@
     'c-mlp': '#6f9bd1', // C — голубой
     'd-lstm': '#a48fd6', // D — фиолетовый
     'e-action': '#1f9d8a', // E — бирюзовый, отличим от A–D на светлом и тёмном фоне
+    'f-hybrid-mlp': '#52a36b', // F — зелёный: гибрид с MLP
+    'g-hybrid-lstm': '#d06f8a', // G — розовый: гибрид с LSTM
   };
 
   const OUTCOME_COLUMNS = [
@@ -1359,7 +1373,15 @@
     [1.3, '#c9a227', '×1.30'],
     [1.5, '#f5c518', '×1.50'],
   ];
-  const BRANCH_LETTERS = { 'a-base': 'A', 'b-reactive': 'B', 'c-mlp': 'C', 'd-lstm': 'D', 'e-action': 'E' };
+  const BRANCH_LETTERS = {
+    'a-base': 'A',
+    'b-reactive': 'B',
+    'c-mlp': 'C',
+    'd-lstm': 'D',
+    'e-action': 'E',
+    'f-hybrid-mlp': 'F',
+    'g-hybrid-lstm': 'G',
+  };
 
   const renderCompareCards = (data) => {
     const host = document.getElementById('compare-cards');

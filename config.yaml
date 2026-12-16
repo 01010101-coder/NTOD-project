@@ -165,6 +165,8 @@ policy:                         # ценовые политики (change m6-pol
     mult: 1.30                  # единственная ступень сигнала (> 1.0)
     target_fire_rate: 0.15      # цель калибровки порога: доля срабатываний (0, 1)
     threshold: {mlp: 0.5, lstm: 0.5}  # порог вероятности вреда по семействам, [0, 1]
+  hybrid:                       # гибридная политика (change hybrid-policy)
+    threshold: {mlp: 0.5, lstm: 0.5}  # порог сигнала планирования гибридных веток, [0, 1]
   live_calibration:             # живая калибровка бюджета (change policy-live-calibration)
     target: reactive            # цель — живая доля ветки B; либо число в (0, 1)
     tolerance: 0.01             # допуск доли срабатываний

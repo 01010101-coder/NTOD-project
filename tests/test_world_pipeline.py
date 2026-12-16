@@ -111,6 +111,7 @@ def _write_config(tmp_path: Path, *, ml_db: Path | None = None) -> Path:
             # Строки flow-формата: калибровки правят их точечно, сохраняя отступы.
             "shift": {"mlp": 0.0, "lstm": 0.0},
             "signal": {"threshold": {"mlp": 0.5, "lstm": 0.5}},
+            "hybrid": {"threshold": {"mlp": 0.5, "lstm": 0.5}},
             "action": {"cost": 0.3, "signal_threshold": None},
             "live_calibration": {
                 "target": 0.12,
@@ -166,10 +167,19 @@ def test_make_world_small_end_to_end(tmp_path: Path) -> None:
     assert signal_json["mode"] == "live"
     assert "action" in policy_json["families"]
     assert "action" in signal_json["families"]
+    assert set(signal_json["hybrid_threshold"]) == {"mlp", "lstm"}
     assert (root / "action_epoch.db").is_file()
     assert (root / "action_epoch.episodes.csv").is_file()
     assert len(list((root / "artifacts" / "action").glob("mlp-v1-*"))) == 1
-    for branch in ("a-base", "b-reactive", "c-mlp", "d-lstm", "e-action"):
+    for branch in (
+        "a-base",
+        "b-reactive",
+        "c-mlp",
+        "d-lstm",
+        "e-action",
+        "f-hybrid-mlp",
+        "g-hybrid-lstm",
+    ):
         assert (root / "worlds" / f"{branch}.db").is_file()
         assert (root / "worlds" / f"{branch}.meta.json").is_file()
     # Сводка plan-eval — таблица «модель × горизонт» в stdout.

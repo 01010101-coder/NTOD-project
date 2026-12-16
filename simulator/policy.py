@@ -38,6 +38,12 @@ simulator-policy): :class:`ReactiveSignalContour` — то же правило �
 :class:`PolicyContour`: их ``price`` подключается к шву ``driver_signal_fn``,
 а кэш на бакет, окно активации, композиция с тарифом мира и диагностика
 общие с контурами цены.
+
+Гибридная политика (change ``hybrid-policy``): :func:`hybrid_contours`
+собирает пару контуров «реактивная цена B + проактивный сигнал водителям по
+планированию семейства» — цена мгновенно реагирует на уже наступивший
+дефицит, а инерционный рычаг предложения получает упреждающий сигнал на
+горизонте ``policy.signal.horizon_min`` с порогом ``policy.hybrid.threshold``.
 """
 
 from bisect import bisect_right
@@ -81,6 +87,7 @@ __all__ = [
     "compose_tariff",
     "has_deficit",
     "effective_prob",
+    "hybrid_contours",
     "model_shift",
     "reactive_multiplier",
     "stair_multiplier",
@@ -640,6 +647,45 @@ class PlanningSignalContour(PolicyContour):
         if p is None:
             return 1.0
         return self._signal_mult if p >= self._threshold else 1.0
+
+
+def hybrid_contours(
+    cfg: AppConfig,
+    *,
+    family: str,
+    activation: datetime | None = None,
+    artifacts_root: str | Path | None = None,
+) -> tuple[ReactiveContour, PlanningSignalContour]:
+    """Собрать пару контуров гибридной политики для семейства ``family``.
+
+    Гибрид — два независимых рычага на одном мире: цена пассажиру по
+    мгновенному реактивному правилу ветки B (:class:`ReactiveContour`) и
+    сигнал водителям/резерву по прогнозу планирования семейства MLP/LSTM
+    (:class:`PlanningSignalContour`) на горизонте ``policy.signal.horizon_min``
+    с порогом ``policy.hybrid.threshold[family]``. Каждый контур получает свой
+    :class:`LiveRowSource` и собственный кэш решения на бакет; оба разделяют
+    окно активации ``activation``. Нет порога семейства в
+    ``policy.hybrid.threshold`` — ``ValueError``; нет артефакта планирования —
+    ``FileNotFoundError`` до старта прогона (guard фабрики ветки).
+    """
+
+    thresholds = cfg.policy.hybrid.threshold
+    if family not in thresholds:
+        raise ValueError(
+            f"policy.hybrid.threshold не содержит порога семейства {family!r}:"
+            f" заданы {sorted(thresholds)}"
+        )
+    step = cfg.engine.agg_step_min
+    price = ReactiveContour(cfg, LiveRowSource(agg_step_min=step), activation=activation)
+    signal = PlanningSignalContour(
+        cfg,
+        LiveRowSource(agg_step_min=step),
+        family=family,
+        artifacts_root=artifacts_root,
+        activation=activation,
+        threshold=thresholds[family],
+    )
+    return price, signal
 
 
 def _forecast_pair(

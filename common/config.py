@@ -774,6 +774,32 @@ class SignalCfg(_CfgBase):
         return value
 
 
+class HybridCfg(_CfgBase):
+    """Гибридная политика (change ``hybrid-policy``): порог сигнала по семействам.
+
+    ``threshold`` — порог вероятности вреда сети планирования для контура
+    сигнала гибридных веток (реактивная цена + проактивный сигнал водителям),
+    каждый в [0, 1]. Горизонт, множитель и целевая доля берутся из
+    ``policy.signal``/``policy.live_calibration``; порог хранится отдельно,
+    потому что замкнутый контур гибридной ветки отличается от C/D
+    (реактивная цена вместо ступеней).
+    """
+
+    threshold: dict[str, float] = Field(default_factory=lambda: {"mlp": 0.5, "lstm": 0.5})
+
+    @field_validator("threshold")
+    @classmethod
+    def _check_threshold(cls, value: dict[str, float]) -> dict[str, float]:
+        """Каждый порог семейства лежит в отрезке [0, 1]."""
+
+        for family, threshold in value.items():
+            if not 0.0 <= threshold <= 1.0:
+                raise ValueError(
+                    f"порог семейства {family!r} должен лежать в [0, 1], получено {threshold}"
+                )
+        return value
+
+
 class LiveCalibrationCfg(_CfgBase):
     """Живая калибровка бюджета вмешательства (change ``policy-live-calibration``).
 
@@ -881,6 +907,7 @@ class PolicyCfg(_CfgBase):
     worlds_dir: str = "data/worlds"
     channel: Literal["price", "heatmap", "both"] = "price"
     signal: SignalCfg = Field(default_factory=SignalCfg)
+    hybrid: HybridCfg = Field(default_factory=HybridCfg)
     live_calibration: LiveCalibrationCfg = Field(default_factory=LiveCalibrationCfg)
     action: PolicyActionCfg = Field(default_factory=PolicyActionCfg)
 

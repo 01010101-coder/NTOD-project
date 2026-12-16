@@ -37,6 +37,7 @@ import yaml
 import simulator.branches as branches_module
 from common.config import AppConfig, MlCfg
 from common.timeutil import add_minutes, from_iso
+from ml.planning import prepare_planning_data, save_planning_artifacts, train_planning
 from ml.train import model_version_for, prepare_training_data, save_model_artifacts, train_model
 from simulator.__main__ import SqliteTripWriter
 from simulator.branches import BRANCHES, generate_branch, generate_worlds, list_worlds
@@ -213,16 +214,30 @@ def mini_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
             result=result,
             ml_cfg=ml_cfg,
         )
+    planning_data = prepare_planning_data(pattern_db, ml_cfg, zones=[0, 1], start=SIM_START_DT)
+    for arch in ("mlp", "lstm"):
+        plan_result = train_planning(arch, planning_data, ml_cfg)
+        plan_dir = root / "artifacts" / "planning" / f"{arch}-v1-2026-01-01"
+        save_planning_artifacts(
+            plan_dir,
+            model_version=plan_dir.name,
+            family=arch,
+            model=plan_result.model,
+            data=planning_data,
+            result=plan_result,
+            ml_cfg=ml_cfg,
+        )
     _write_action_artifact(root / "artifacts", ml_cfg)
     return root
 
 
 @pytest.fixture
 def mini_artifacts(mini_root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Подменить корень артефактов веточного генератора на мини-каталог."""
+    """Подменить корни артефактов M3 и планирования веточного генератора."""
 
     root = mini_root / "artifacts"
     monkeypatch.setattr(branches_module, "ARTIFACTS_ROOT", root)
+    monkeypatch.setattr(branches_module, "PLANNING_ARTIFACTS_ROOT", root / "planning")
     return root
 
 
@@ -380,8 +395,8 @@ def test_generate_worlds_short_grid(
         assert _forecasts(db), f"{name}: тень должна писать строки тест-дня"
 
     out = capsys.readouterr().out
-    assert out.count("policy_fire_rate") == 4  # b, c, d и e-action
-    assert "worlds: branches=5" in out
+    assert out.count("policy_fire_rate") == 6  # b, c, d, e-action и гибриды F/G
+    assert "worlds: branches=7" in out
     for name in BRANCHES:
         assert f"world: branch={name} wall=" in out
 
@@ -409,7 +424,7 @@ def test_generate_worlds_guard_before_any_branch(
 
     assert result is None
     assert "занятые ветки: a-base" in capsys.readouterr().err
-    for name in ("b-reactive", "c-mlp", "d-lstm", "e-action"):
+    for name in ("b-reactive", "c-mlp", "d-lstm", "e-action", "f-hybrid-mlp", "g-hybrid-lstm"):
         assert not (worlds / f"{name}.db").exists()  # ни одна не создана
     conn = sqlite3.connect(str(worlds / "a-base.db"))
     try:
@@ -464,7 +479,7 @@ def test_branch_cli_all_short_grid(tmp_path: Path, mini_root: Path) -> None:
         cwd=tmp_path,
     )
     assert result.returncode == 0, result.stderr
-    assert "worlds: branches=5" in result.stdout
+    assert "worlds: branches=7" in result.stdout
 
     for name in BRANCHES:
         db = tmp_path / "worlds" / f"{name}.db"
@@ -500,6 +515,8 @@ def test_list_worlds_registry(tmp_path: Path, mini_artifacts: Path) -> None:
         "ступени по прогнозу MLP",
         "ступени по прогнозу LSTM",
         "тариф по сети действия",
+        "гибрид: реактивная цена + сигнал планирования MLP",
+        "гибрид: реактивная цена + сигнал планирования LSTM",
     ]
     assert all(not info.exists for info in infos)  # пустой каталог — не ошибка
     assert all(info.db == worlds / f"{info.name}.db" for info in infos)
@@ -558,7 +575,7 @@ def test_worlds_warmup_bit_identical(tmp_path: Path, mini_artifacts: Path) -> No
             )
             assert empty == 0  # прогнозы прогрева не пишутся ни в одной ветке
         # После границы активная политика меняет историю во всех контурных ветках.
-        for name in ("b-reactive", "c-mlp", "d-lstm", "e-action"):
+        for name in ("b-reactive", "c-mlp", "d-lstm", "e-action", "f-hybrid-mlp", "g-hybrid-lstm"):
             assert suffix_metrics[name] != suffix_metrics["a-base"], name
     finally:
         for conn in conns.values():

@@ -553,7 +553,7 @@ def _wait_log(log, minimum: int, timeout: float = 60.0) -> None:
 
 
 def test_api_worlds_registry(tmp_path):
-    """GET /api/worlds: Эпоха первой + 4 ветки реестра с метками и exists (1)."""
+    """GET /api/worlds: Эпоха первой + ветки реестра с метками и exists (1)."""
 
     worlds = tmp_path / "worlds"
     worlds.mkdir()
@@ -570,6 +570,8 @@ def test_api_worlds_registry(tmp_path):
         "c-mlp",
         "d-lstm",
         "e-action",
+        "f-hybrid-mlp",
+        "g-hybrid-lstm",
     ]
     assert entries[0]["label"] == EPOCH_LABEL
     assert "rng-разделения" in entries[0]["label"]

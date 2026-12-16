@@ -13,7 +13,12 @@
 контур отдаёт движку тариф ``price`` и наблюдателей истории для ``run``.
 Контурные ветки реестра: ``b-reactive`` — реактивное правило, ``c-mlp``/
 ``d-lstm`` — ступени по прогнозу артефактов M3 (их отсутствие — guard до
-старта прогона, CLI — exit 2).
+старта прогона, CLI — exit 2). Гибридные ветки ``f-hybrid-mlp`` и
+``g-hybrid-lstm`` (change ``hybrid-policy``) всегда включают оба рычага
+независимо от ``policy.channel``: реактивная цена ветки B и проактивный
+сигнал водителям по прогнозу планирования семейства на горизонте
+``policy.signal.horizon_min`` с порогом ``policy.hybrid.threshold``; их
+артефакт планирования обязателен до прогона.
 
 Канал политики (change ``policy-driver-signal``, спека simulator-branches):
 фабрика ветки возвращает пару «контур цены | None» и «контур сигнала | None»
@@ -64,6 +69,7 @@ from simulator.policy import (
     ReactiveContour,
     ReactiveSignalContour,
     ShadowForecaster,
+    hybrid_contours,
 )
 from simulator.writers import (
     GUARD_MESSAGE,
@@ -77,6 +83,15 @@ from storage.repo import insert_forecasts
 from storage.schema import init_db
 
 WORLDS_DIR = Path("data/worlds")
+
+PLANNING_ARTIFACTS_ROOT = Path("artifacts/planning")
+"""Корень артефактов планирования по умолчанию; точка подмены в тестах."""
+
+HYBRID_BRANCHES: dict[str, str] = {
+    "f-hybrid-mlp": "mlp",
+    "g-hybrid-lstm": "lstm",
+}
+"""Гибридные ветки реестра: имя ветки → семейство сети планирования."""
 
 ContourPair = tuple[PolicyContour | None, PolicyContour | None]
 """Пара фабрики ветки: (контур цены | None, контур сигнала | None) по каналу."""
@@ -94,13 +109,16 @@ class BranchSpec:
     ``simulator-branches``/``policy-driver-signal``): контур цены подключается
     как ``price_fn``, контур сигнала — как ``driver_signal_fn``; каждый отдаёт
     наблюдателей истории для ``run``. Оба ``None`` — мир без политики (ветка
-    ``a-base``): тариф зон даёт среда.
+    ``a-base``): тариф зон даёт среда. ``channel_override`` фиксирует
+    эффективный канал ветки (гибридные ветки всегда ``both``) для метаданных и
+    решения о сборке контура сигнала при явном ``price_fn``.
     """
 
     name: str
     label: str
     price_fn_factory: Callable[[AppConfig], Callable[[int, datetime], float]] | None = None
     contour_factory: Callable[..., ContourPair] | None = None
+    channel_override: str | None = None
 
 
 @dataclass(frozen=True)
@@ -149,6 +167,17 @@ def _artifacts_root(cfg: AppConfig) -> Path:
     return ARTIFACTS_ROOT if configured == Path("artifacts") else configured
 
 
+def _planning_artifacts_root(cfg: AppConfig) -> Path:
+    """Корень артефактов планирования ветки: ``ml.planning.artifacts_root``.
+
+    Дефолт ``artifacts/planning`` отдаётся константой ``PLANNING_ARTIFACTS_ROOT``
+    (точка подмены в тестах, прецедент ``_artifacts_root`` для M3).
+    """
+
+    configured = Path(cfg.ml.planning.artifacts_root)
+    return PLANNING_ARTIFACTS_ROOT if configured == Path("artifacts/planning") else configured
+
+
 def _stair_contours_factory(family: str) -> Callable[[AppConfig], ContourPair]:
     """Фабрика контуров веток C/D по каналу для семейства ``family``.
 
@@ -174,8 +203,34 @@ def _stair_contours_factory(family: str) -> Callable[[AppConfig], ContourPair]:
         signal: PolicyContour | None = None
         if channel in ("heatmap", "both"):
             signal = PlanningSignalContour(
-                cfg, LiveRowSource(agg_step_min=step), family=family, activation=activation
+                cfg,
+                LiveRowSource(agg_step_min=step),
+                family=family,
+                artifacts_root=_planning_artifacts_root(cfg),
+                activation=activation,
             )
+        return price, signal
+
+    return factory
+
+
+def _hybrid_contours_factory(family: str) -> Callable[[AppConfig], ContourPair]:
+    """Фабрика гибридных веток F/G: реактивная цена + сигнал планирования.
+
+    Оба рычага активны всегда, независимо от ``policy.channel``: контур цены —
+    :class:`ReactiveContour` (правило ветки B), контур сигнала —
+    :class:`PlanningSignalContour` семейства ``family`` с порогом
+    ``policy.hybrid.threshold[family]``. Артефакт планирования семейства
+    обязателен до прогона (``FileNotFoundError`` из построения контура).
+    """
+
+    def factory(cfg: AppConfig, activation: datetime | None = None) -> ContourPair:
+        price, signal = hybrid_contours(
+            cfg,
+            family=family,
+            activation=activation,
+            artifacts_root=_planning_artifacts_root(cfg),
+        )
         return price, signal
 
     return factory
@@ -221,6 +276,18 @@ BRANCHES: dict[str, BranchSpec] = {
         "d-lstm", "ступени по прогнозу LSTM", contour_factory=_stair_contours_factory("lstm")
     ),
     "e-action": BranchSpec("e-action", "тариф по сети действия", contour_factory=_action_contours),
+    "f-hybrid-mlp": BranchSpec(
+        "f-hybrid-mlp",
+        "гибрид: реактивная цена + сигнал планирования MLP",
+        contour_factory=_hybrid_contours_factory("mlp"),
+        channel_override="both",
+    ),
+    "g-hybrid-lstm": BranchSpec(
+        "g-hybrid-lstm",
+        "гибрид: реактивная цена + сигнал планирования LSTM",
+        contour_factory=_hybrid_contours_factory("lstm"),
+        channel_override="both",
+    ),
 }
 
 
@@ -321,7 +388,8 @@ def _contours_for_branch(
     price_contour: PolicyContour | None = None
     signal_contour: PolicyContour | None = None
     policy = price_fn
-    needs_signal = cfg.policy.channel in ("heatmap", "both")
+    effective_channel = spec.channel_override or cfg.policy.channel
+    needs_signal = effective_channel in ("heatmap", "both")
     if spec.contour_factory is not None and (price_fn is None or needs_signal):
         price_contour, signal_contour = spec.contour_factory(cfg, activation)
     if price_fn is not None:
@@ -475,7 +543,7 @@ def generate_branch(
         db,
         {
             "branch": name,
-            "channel": cfg.policy.channel,
+            "channel": spec.channel_override or cfg.policy.channel,
             "seed": cfg.seed if seed is None else seed,
             "days": days,
             "price_fire_rate": None if price_contour is None else price_contour.fire_rate,

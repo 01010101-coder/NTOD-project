@@ -54,6 +54,7 @@ from simulator.policy import (
     ReactiveSignalContour,
     compose_tariff,
     has_deficit,
+    hybrid_contours,
     model_shift,
     reactive_multiplier,
     stair_multiplier,
@@ -1096,3 +1097,85 @@ def test_action_contour_large_cost_never_fires() -> None:
     for offset in range(0, 20, 5):
         assert contour.price(0, add_minutes(start, offset)) == pytest.approx(1.0)
     assert contour.fire_rate == 0.0
+
+
+# --- Группа 6: гибридная политика (change hybrid-policy) ---------------------
+
+
+def test_hybrid_contours_reactive_price_and_planning_signal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Гибрид: цена — факт дефицита B, сигнал — планирование с порогом hybrid."""
+
+    import simulator.policy as policy_module
+
+    stub = StubPredictor({0: 0.70, 1: 0.30})
+    monkeypatch.setattr(policy_module, "PlanningPredictor", lambda *args, **kwargs: stub)
+    cfg = micro_config(
+        ml={"train_days": 0},
+        policy={
+            "reactive_mult": 1.30,
+            "signal": {
+                "horizon_min": 60,
+                "mult": 1.25,
+                "threshold": {"mlp": 0.10, "lstm": 0.10},
+            },
+            "hybrid": {"threshold": {"mlp": 0.75, "lstm": 0.60}},
+        },
+    )
+    price, signal = hybrid_contours(cfg, family="lstm")
+    assert isinstance(price, ReactiveContour)
+    assert isinstance(signal, PlanningSignalContour)
+    engine = Engine(cfg)
+    price.bind(engine)
+    signal.bind(engine)
+
+    start = world_start(cfg)
+    price.on_metrics_row(_row(ts=start, zone_id=0, requests=10, free_drivers=1, unfulfilled=0))
+    price.on_metrics_row(_row(ts=start, zone_id=1, requests=2, free_drivers=5, unfulfilled=0))
+    t = add_minutes(start, 7)
+    assert price.price(0, t) == pytest.approx(1.30)  # реактивная цена ветки B
+    assert price.price(1, t) == pytest.approx(1.0)
+
+    # Сигнал: порог policy.hybrid.threshold (0.60), а не policy.signal (0.10).
+    assert signal.price(0, t) == pytest.approx(1.25)
+    assert signal.price(1, t) == pytest.approx(1.0)
+    # Тот же прогноз 0.70 ниже гибридного порога 0.75 — MLP-сигнал молчит.
+    _price_mlp, signal_mlp = hybrid_contours(cfg, family="mlp")
+    signal_mlp.bind(Engine(cfg))
+    assert signal_mlp.price(0, t) == pytest.approx(1.0)
+
+
+def test_hybrid_contours_missing_threshold_and_artifact(tmp_path: Path) -> None:
+    """Нет порога семейства — ValueError; нет артефакта планирования — FileNotFoundError."""
+
+    cfg = micro_config(ml={"train_days": 0}, policy={"hybrid": {"threshold": {"mlp": 0.5}}})
+    with pytest.raises(ValueError, match="lstm"):
+        hybrid_contours(cfg, family="lstm")
+    with pytest.raises(FileNotFoundError, match="mlp"):
+        hybrid_contours(cfg, family="mlp", artifacts_root=tmp_path)
+
+
+def test_hybrid_contours_explicit_activation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Явная граница активации передаётся обоим контурам гибрида."""
+
+    import simulator.policy as policy_module
+
+    stub = StubPredictor({0: 0.90, 1: 0.90})
+    monkeypatch.setattr(policy_module, "PlanningPredictor", lambda *args, **kwargs: stub)
+    cfg = micro_config(
+        ml={"train_days": 30},
+        policy={"hybrid": {"threshold": {"mlp": 0.5, "lstm": 0.5}}},
+    )
+    activation = add_minutes(world_start(cfg), 28 * 1440)
+    price, signal = hybrid_contours(cfg, family="mlp", activation=activation)
+    price.bind(Engine(cfg))
+    signal.bind(Engine(cfg))
+    before = add_minutes(activation, -1)
+    assert price.price(0, before) == 1.0
+    assert signal.price(0, before) == 1.0
+    assert price.fire_slots == 0 and signal.fire_slots == 0
+    # Цена реактивная ещё не видела факта, а сигнал планирования сработал.
+    assert price.price(0, activation) == 1.0
+    assert signal.price(0, activation) == pytest.approx(cfg.policy.signal.mult)
+    assert signal.fire_slots == 1
