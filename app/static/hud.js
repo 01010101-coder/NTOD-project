@@ -116,10 +116,7 @@
   // Подсказка о тестовой неделе (дни 31–37): только там есть прогнозы
   // моделей и только там миры B/C/D меняют тариф. Без неё пустой режим
   // «Прогноз» и тариф ×1.00 выглядят как поломка.
-  const POLICY_WORLDS = { 'b-reactive': 'B', 'c-mlp': 'C', 'd-lstm': 'D', 'e-action': 'E' };
-  const POLICY_HINTS = {
-    'e-action': 'E — тариф по сети действия, удержание 30 мин (дни 31–37)',
-  };
+  const POLICY_WORLDS = { 'b-reactive': 'B', 'c-mlp': 'C', 'd-lstm': 'D' };
   const TEST_WEEK_MIN = 30 * 1440;
   const JUMP_MIN = TEST_WEEK_MIN + 18 * 60; // день 31, 18:00 — вечерний пик
   let noteText = '';
@@ -146,8 +143,7 @@
       text = 'Прогноз моделей есть только для тестовой недели — дни 31–37.';
     } else if (!kind && POLICY_WORLDS[name] && beforeTest) {
       kind = 'policy';
-      text = POLICY_HINTS[name]
-        ?? `Политика мира ${POLICY_WORLDS[name]} меняет тариф только на тестовой неделе — дни 31–37.`;
+      text = `Политика мира ${POLICY_WORLDS[name]} меняет тариф только на тестовой неделе — дни 31–37.`;
     }
     if (kind && kind !== 'wait' && dismissed.has(`${name}|${kind}`)) text = '';
     if (text !== noteText) {

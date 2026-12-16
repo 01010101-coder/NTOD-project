@@ -8,7 +8,9 @@
 """
 
 import json
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -103,7 +105,6 @@ def _write_config(tmp_path: Path, *, ml_db: Path | None = None) -> Path:
                 "window_min": 30,
                 "artifacts_root": str(root / "planning"),
             },
-            "action": {"db": str(root / "action_epoch.db")},
         },
         "policy": {
             "worlds_dir": str(root / "worlds"),
@@ -111,7 +112,6 @@ def _write_config(tmp_path: Path, *, ml_db: Path | None = None) -> Path:
             # Строки flow-формата: калибровки правят их точечно, сохраняя отступы.
             "shift": {"mlp": 0.0, "lstm": 0.0},
             "signal": {"threshold": {"mlp": 0.5, "lstm": 0.5}},
-            "action": {"cost": 0.3, "signal_threshold": None},
             "live_calibration": {
                 "target": 0.12,
                 "tolerance": 0.05,
@@ -164,18 +164,19 @@ def test_make_world_small_end_to_end(tmp_path: Path) -> None:
     signal_json = json.loads((root / "artifacts" / "signal-calibration.json").read_text())
     assert policy_json["mode"] == "live"
     assert signal_json["mode"] == "live"
-    assert "action" in policy_json["families"]
-    assert "action" in signal_json["families"]
-    assert (root / "action_epoch.db").is_file()
-    assert (root / "action_epoch.episodes.csv").is_file()
-    assert len(list((root / "artifacts" / "action").glob("mlp-v1-*"))) == 1
-    for branch in ("a-base", "b-reactive", "c-mlp", "d-lstm", "e-action"):
+    assert set(policy_json["families"]) == {"mlp", "lstm"}
+    assert set(signal_json["families"]) == {"mlp", "lstm"}
+    assert not (root / "action_epoch.db").exists()
+    assert not (root / "action_epoch.episodes.csv").exists()
+    assert not (root / "artifacts" / "action").exists()
+    for branch in ("a-base", "b-reactive", "c-mlp", "d-lstm"):
         assert (root / "worlds" / f"{branch}.db").is_file()
         assert (root / "worlds" / f"{branch}.meta.json").is_file()
+    assert not (root / "worlds" / "e-action.db").exists()
     # Сводка plan-eval — таблица «модель × горизонт» в stdout.
     assert "model" in result.stdout and "horizon" in result.stdout
     assert "mlp" in result.stdout and "календарь" in result.stdout
-    assert "effect" in result.stdout and "monotonicity" in result.stdout
+    assert "action-train" not in result.stdout and "action-eval" not in result.stdout
     # Калибровки точечно обновили именно временный конфиг.
     assert f"config={config}" in result.stdout
 
@@ -194,3 +195,37 @@ def test_make_world_stops_on_first_error(tmp_path: Path) -> None:
     assert not (root / "artifacts").exists()
     assert not (root / "planning").exists()
     assert not (root / "worlds").exists()
+
+
+def _run_python(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
+    """Запустить python-модуль проекта из заданного cwd."""
+
+    return subprocess.run(
+        [sys.executable, *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={**os.environ, "PYTHONPATH": str(PROJECT_ROOT)},
+    )
+
+
+def test_removed_action_commands_unavailable(tmp_path: Path) -> None:
+    """Спека build-tooling: команд действия нет в справке, вызовы дают ненулевой
+    код без создания файлов; удалённый генератор эпохи тоже недоступен."""
+
+    help_result = _run_python(["-m", "ml", "--help"], tmp_path)
+    assert help_result.returncode == 0
+    for command in ("train", "sweep", "infer", "plan-train", "plan-eval"):
+        assert command in help_result.stdout
+    assert "action-train" not in help_result.stdout
+    assert "action-eval" not in help_result.stdout
+
+    for args in (
+        ["-m", "ml", "action-train"],
+        ["-m", "ml", "action-eval"],
+        ["-m", "simulator.exploration"],
+    ):
+        result = _run_python(args, tmp_path)
+        assert result.returncode != 0
+    assert list(tmp_path.iterdir()) == []

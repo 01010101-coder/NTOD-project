@@ -45,7 +45,6 @@ from simulator.engine import Engine
 from simulator.env import WorldEnv
 from simulator.live import AssignEvent, MinuteRecord
 from simulator.policy import (
-    ActionContour,
     LiveRowSource,
     NetworkPredictor,
     PlanningSignalContour,
@@ -1029,70 +1028,3 @@ def test_negative_shift_keeps_upper_stairs_reachable() -> None:
     mults = [stair_multiplier(p, delta, DEFAULT_STAIRS) for p in probs]
     assert mults == sorted(mults)
     assert {1.15, 1.30, 1.50} <= set(mults)
-
-
-class _BalanceStub:
-    """Стаб сети действия со счётами сценария «выбор по балансу»."""
-
-    def __init__(self) -> None:
-        self.calls = 0
-
-    def predict(self, zone_id: int, ts) -> dict[float, tuple[float, float]]:
-        self.calls += 1
-        return {
-            1.0: (2.0, 60.0),
-            1.15: (1.6, 59.0),
-            1.30: (1.0, 57.0),
-            1.50: (0.9, 55.0),
-        }
-
-
-def _action_cfg(cost: float):
-    """Мир с явной ручкой c и активацией с первой минуты."""
-
-    cfg = micro_config()
-    return cfg.model_copy(
-        update={
-            "policy": cfg.policy.model_copy(
-                update={"action": cfg.policy.action.model_copy(update={"cost": cost})}
-            )
-        }
-    )
-
-
-def test_action_contour_chooses_by_balance() -> None:
-    """При cost 0.2 минимум J — ступень ×1.30."""
-
-    cfg = _action_cfg(0.2)
-    stub = _BalanceStub()
-    contour = ActionContour(cfg, stub, LiveRowSource(), activation=world_start(cfg))
-    contour.bind(Engine(cfg))
-    assert contour.price(0, world_start(cfg)) == pytest.approx(1.30)
-
-
-def test_action_contour_holds_surcharge() -> None:
-    """Выбор ×1.30 держится 6 бакетов без повторного вызова прогнозиста."""
-
-    cfg = _action_cfg(0.2)
-    stub = _BalanceStub()
-    start = world_start(cfg)
-    contour = ActionContour(cfg, stub, LiveRowSource(), activation=start)
-    contour.bind(Engine(cfg))
-    for offset in range(0, 30, 5):
-        assert contour.price(0, add_minutes(start, offset)) == pytest.approx(1.30)
-    assert stub.calls == 1
-    contour.price(0, add_minutes(start, 30))
-    assert stub.calls == 2
-
-
-def test_action_contour_large_cost_never_fires() -> None:
-    """Дорогая потеря пассажира оставляет тариф мира, доля срабатываний 0."""
-
-    cfg = _action_cfg(100.0)
-    stub = _BalanceStub()
-    start = world_start(cfg)
-    contour = ActionContour(cfg, stub, LiveRowSource(), activation=start)
-    contour.bind(Engine(cfg))
-    for offset in range(0, 20, 5):
-        assert contour.price(0, add_minutes(start, offset)) == pytest.approx(1.0)
-    assert contour.fire_rate == 0.0

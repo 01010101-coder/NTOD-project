@@ -258,6 +258,24 @@ def test_generate_branch_unknown_branch_raises():
         generate_branch("no-such-branch", cfg, days=2)
 
 
+def test_removed_branch_e_action_unknown(tmp_path: Path):
+    """Спека simulator-branches: ``e-action`` — неизвестная ветка до записи данных."""
+
+    cfg = load_config(REFERENCE_CONFIG)
+    db = tmp_path / "e-action.db"
+    meta = tmp_path / "e-action.meta.json"
+    db.write_bytes(b"old-db")
+    meta.write_text('{"old": true}\n', encoding="utf-8")
+    db_before = db.read_bytes()
+    meta_before = meta.read_bytes()
+
+    with pytest.raises(ValueError, match="e-action"):
+        generate_branch("e-action", cfg, days=2, db_path=str(db))
+
+    assert db.read_bytes() == db_before
+    assert meta.read_bytes() == meta_before
+
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 # Интерпретатор текущего окружения: .venv/bin/python на POSIX, .venv/Scripts/python.exe на Windows.
 PYTHON = Path(sys.executable)
@@ -332,6 +350,18 @@ def test_branch_cli_unknown_branch(tmp_path):
     assert not (tmp_path / "x.db").exists()
 
 
+def test_branch_cli_e_action_rejected_without_writes(tmp_path):
+    """Удалённая ветка так же неизвестна в CLI: exit 2, файлы не тронуты."""
+
+    db = tmp_path / "e-action.db"
+    db.write_bytes(b"old-db")
+    result = _run_branch_cli(["--branch", "e-action", "--days", "1", "--db", str(db)])
+    assert result.returncode == 2
+    assert "e-action" in result.stderr
+    assert db.read_bytes() == b"old-db"
+    assert not (tmp_path / "e-action.meta.json").exists()
+
+
 def test_branch_reproducibility(tmp_path):
     """Две генерации a-base побитово идентичны; другой seed различается (5.1)."""
 
@@ -400,11 +430,12 @@ def _policy_world_config() -> AppConfig:
 
 
 def test_registry_contains_policy_branches():
-    """Реестр: b-reactive/c-mlp/d-lstm — контурные фабрики, a-base — без политики (5.1)."""
+    """Реестр: ровно A–D; b-reactive/c-mlp/d-lstm — контурные, a-base — без политики."""
 
+    assert list(BRANCHES) == ["a-base", "b-reactive", "c-mlp", "d-lstm"]
     assert BRANCHES["a-base"].price_fn_factory is None
     assert BRANCHES["a-base"].contour_factory is None
-    for name in ("b-reactive", "c-mlp", "d-lstm", "e-action"):
+    for name in ("b-reactive", "c-mlp", "d-lstm"):
         assert BRANCHES[name].contour_factory is not None
         assert BRANCHES[name].price_fn_factory is None
 

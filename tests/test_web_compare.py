@@ -418,10 +418,9 @@ def test_build_compare_deltas_and_order(tmp_path):
         "b-reactive",
         "c-mlp",
         "d-lstm",
-        "e-action",
     ]
 
-    a_base, b_reactive, c_mlp, d_lstm, e_action = branches
+    a_base, b_reactive, c_mlp, d_lstm = branches
     assert a_base["exists"] is True and a_base["outcomes"]["revenue"] == pytest.approx(1000.0)
     assert a_base["delta"] == dict.fromkeys(OUTCOME_KEYS)  # у A дельт нет
 
@@ -436,7 +435,6 @@ def test_build_compare_deltas_and_order(tmp_path):
     assert c_mlp["delta"]["unfulfilled"] is None
 
     assert d_lstm["exists"] is False
-    assert e_action["exists"] is False
     assert len(a_base["revenue_series"]) == 24
     assert a_base["revenue_series"][-1] == pytest.approx(1000.0)
     assert c_mlp["revenue_series"][-1] == pytest.approx(1050.0)
@@ -472,6 +470,25 @@ def test_build_compare_no_worlds(tmp_path):
     assert all(branch["exists"] is False for branch in data["branches"])
     assert all(branch["outcomes"] == dict.fromkeys(OUTCOME_KEYS) for branch in data["branches"])
     assert data["accuracy"]["rows"] == []
+
+
+def test_build_compare_ignores_legacy_e_files(tmp_path):
+    """Историческая БД ``e-action.db`` не расширяет сравнение: ровно четыре ветки."""
+
+    worlds = tmp_path / "worlds"
+    _revenue_db(worlds / "a-base.db", 1.0)
+    _revenue_db(worlds / "e-action.db", 1.2)
+    (worlds / "e-action.meta.json").write_text('{"channel": "both"}\n', encoding="utf-8")
+
+    data = build_compare(_revenue_cfg(), worlds)
+    assert [branch["name"] for branch in data["branches"]] == [
+        "a-base",
+        "b-reactive",
+        "c-mlp",
+        "d-lstm",
+    ]
+    assert "e-action" not in {branch["name"] for branch in data["branches"]}
+    assert data["branches"][0]["outcomes"]["trips"] > 0  # A посчитана, E не влияет
 
 
 def test_accuracy_ignores_branch_forecasts(tmp_path):
@@ -542,7 +559,6 @@ def test_api_compare_response(tmp_path):
         "b-reactive",
         "c-mlp",
         "d-lstm",
-        "e-action",
     ]
     by_name = {branch["name"]: branch for branch in data["branches"]}
     assert set(by_name["c-mlp"]) == {
@@ -569,7 +585,7 @@ def test_api_compare_empty_worlds(tmp_path):
 
     assert response.status_code == 200
     data = response.json()
-    assert len(data["branches"]) == 5
+    assert len(data["branches"]) == 4
     assert all(branch["exists"] is False for branch in data["branches"])
     assert all(branch["outcomes"] == dict.fromkeys(OUTCOME_KEYS) for branch in data["branches"])
     assert data["accuracy"] == {"source": BASE_BRANCH, "rows": []}

@@ -111,46 +111,6 @@ def _fill_pattern_db(db_path: Path) -> None:
     conn.close()
 
 
-def _write_action_artifact(root: Path, ml_cfg: MlCfg) -> None:
-    """Мини-артефакт сети действия: надбавка снижает прогноз вреда сильнее, чем спрос."""
-
-    import torch
-
-    from ml.action import ActionNet, ActionScalers
-    from ml.model import TRUNK_OUTPUT_DIM, MLPTrunk, set_global_seed
-
-    set_global_seed(ml_cfg.seed)
-    mults = [1.0, 1.15, 1.30, 1.50]
-    model = ActionNet(MLPTrunk(ml_cfg, 2), len(mults))
-    with torch.no_grad():
-        model.hidden.weight.zero_()
-        model.hidden.bias.zero_()
-        model.out.weight.zero_()
-        model.out.bias.zero_()
-        span = torch.arange(len(mults), dtype=torch.float32)
-        # AICODE-NOTE: one-hot ступени входит в hidden, выход 64→2 только читает эти единицы.
-        for index in range(len(mults)):
-            model.hidden.weight[index, TRUNK_OUTPUT_DIM + index] = 1.0
-        model.out.weight[0, : len(mults)] = -5.0 * span
-        model.out.weight[1, : len(mults)] = -0.05 * span
-    steps = int(ml_cfg.window_hours * 60 // 5)
-    scalers = ActionScalers().fit(np.zeros((4, steps, 17)))
-    model_dir = root / "action" / "mlp-v1-2026-01-01"
-    model_dir.mkdir(parents=True)
-    torch.save(
-        {
-            "state_dict": model.state_dict(),
-            "ml_cfg": ml_cfg.model_dump(),
-            "mults": mults,
-            "n_zones": 2,
-        },
-        model_dir / "weights.pt",
-    )
-    scalers.save(model_dir / "scalers.pkl")
-    (model_dir / "loss.json").write_text("[]\n", encoding="utf-8")
-    (model_dir / "metrics.json").write_text("{}\n", encoding="utf-8")
-
-
 def _policy_world_config() -> AppConfig:
     """Мир тестов m6-worlds: 2 зоны, спавн включён, случайных событий нет;
     политика и тень активны со дня ``ml.train_days + 1`` (день 2)."""
@@ -213,7 +173,6 @@ def mini_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
             result=result,
             ml_cfg=ml_cfg,
         )
-    _write_action_artifact(root / "artifacts", ml_cfg)
     return root
 
 
@@ -380,8 +339,8 @@ def test_generate_worlds_short_grid(
         assert _forecasts(db), f"{name}: тень должна писать строки тест-дня"
 
     out = capsys.readouterr().out
-    assert out.count("policy_fire_rate") == 4  # b, c, d и e-action
-    assert "worlds: branches=5" in out
+    assert out.count("policy_fire_rate") == 3  # b, c, d
+    assert "worlds: branches=4" in out
     for name in BRANCHES:
         assert f"world: branch={name} wall=" in out
 
@@ -409,7 +368,7 @@ def test_generate_worlds_guard_before_any_branch(
 
     assert result is None
     assert "занятые ветки: a-base" in capsys.readouterr().err
-    for name in ("b-reactive", "c-mlp", "d-lstm", "e-action"):
+    for name in ("b-reactive", "c-mlp", "d-lstm"):
         assert not (worlds / f"{name}.db").exists()  # ни одна не создана
     conn = sqlite3.connect(str(worlds / "a-base.db"))
     try:
@@ -464,7 +423,7 @@ def test_branch_cli_all_short_grid(tmp_path: Path, mini_root: Path) -> None:
         cwd=tmp_path,
     )
     assert result.returncode == 0, result.stderr
-    assert "worlds: branches=5" in result.stdout
+    assert "worlds: branches=4" in result.stdout
 
     for name in BRANCHES:
         db = tmp_path / "worlds" / f"{name}.db"
@@ -499,7 +458,6 @@ def test_list_worlds_registry(tmp_path: Path, mini_artifacts: Path) -> None:
         "реактивная политика",
         "ступени по прогнозу MLP",
         "ступени по прогнозу LSTM",
-        "тариф по сети действия",
     ]
     assert all(not info.exists for info in infos)  # пустой каталог — не ошибка
     assert all(info.db == worlds / f"{info.name}.db" for info in infos)
@@ -514,6 +472,30 @@ def test_list_worlds_registry(tmp_path: Path, mini_artifacts: Path) -> None:
         update={"policy": cfg.policy.model_copy(update={"worlds_dir": str(worlds)})}
     )
     assert list_worlds(cfg_with_dir) == infos
+
+
+def test_old_e_files_ignored_by_registry_and_grid(tmp_path: Path, mini_artifacts: Path) -> None:
+    """Старые ``e-action.db``/метаданные не становятся веткой и не блокируют сетку."""
+
+    cfg = _policy_world_config()
+    worlds = tmp_path / "worlds"
+    worlds.mkdir()
+    legacy_db = worlds / "e-action.db"
+    legacy_meta = worlds / "e-action.meta.json"
+    legacy_db.write_bytes(b"legacy-e-db")
+    legacy_meta.write_text('{"branch": "e-action"}\n', encoding="utf-8")
+
+    assert [info.name for info in list_worlds(cfg, worlds_dir=worlds)] == [
+        "a-base",
+        "b-reactive",
+        "c-mlp",
+        "d-lstm",
+    ]
+    result = generate_worlds(cfg, seed=SEED, days=1, worlds_dir=worlds)
+    assert result is not None
+    assert list(result) == ["a-base", "b-reactive", "c-mlp", "d-lstm"]
+    assert legacy_db.read_bytes() == b"legacy-e-db"
+    assert legacy_meta.read_text(encoding="utf-8") == '{"branch": "e-action"}\n'
 
 
 # --- задача 3.4: побитовое совпадение прогрева сетки --------------------------
@@ -558,7 +540,7 @@ def test_worlds_warmup_bit_identical(tmp_path: Path, mini_artifacts: Path) -> No
             )
             assert empty == 0  # прогнозы прогрева не пишутся ни в одной ветке
         # После границы активная политика меняет историю во всех контурных ветках.
-        for name in ("b-reactive", "c-mlp", "d-lstm", "e-action"):
+        for name in ("b-reactive", "c-mlp", "d-lstm"):
             assert suffix_metrics[name] != suffix_metrics["a-base"], name
     finally:
         for conn in conns.values():

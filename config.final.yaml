@@ -138,8 +138,6 @@ ml:                             # приложение А плана M3 (change 
     horizons_min: [60, 120]     # горизонты упреждения, минут (кратны 5, [15, 240])
     window_min: 30              # окно цели: вред хотя бы в одном бакете окна
     artifacts_root: artifacts/final/planning  # отдельный корень финального мира
-  action:                       # сеть действия и эпоха исследования (change ml-action-model)
-    db: data/final/action_epoch.db
 
 policy:                         # ценовые политики (change m6-policy; прил. А плана M5+M6)
   horizon_min: 15               # лучший test-F1; фиксируется до генерации веток
@@ -164,6 +162,3 @@ policy:                         # ценовые политики (change m6-pol
     max_iter: 8                 # максимум прогонов поиска одной ручки
     max_rounds: 2               # раунды «сигнал → цена» при канале both
     window_days: 7              # дни 24–30: будни + выходные (design решение 7)
-  action:                       # ручки ветки E (change ml-action-model)
-    cost: 0.182                 # живая калибровка бюджета к доле ветки B
-    signal_threshold: 0.848     # порог сигнала ветки E (null = порог mlp)

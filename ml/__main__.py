@@ -25,21 +25,11 @@ import json
 import sqlite3
 import sys
 from collections.abc import Callable
-from datetime import date
 from pathlib import Path
 
 from common.config import AppConfig, load_config
-from ml.action import (
-    action_artifact_dir,
-    collect_action_examples,
-    episodes_path_for,
-    evaluate_action,
-    render_action_table,
-    save_action_artifact,
-    train_action_model,
-)
 from ml.dataset import SqliteRowSource, world_start
-from ml.infer import MODELS_CHOICES, latest_artifact_dir, run_inference, summarize_run
+from ml.infer import MODELS_CHOICES, run_inference, summarize_run
 from ml.planning import (
     evaluate_planning,
     prepare_planning_data,
@@ -110,20 +100,6 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     plan_eval = subparsers.add_parser(
         "plan-eval", help="таблица оценки планирования: сети и бейзлайны по горизонтам"
     )
-    action_train = subparsers.add_parser(
-        "action-train", help="обучить сеть действия на эпохе исследования"
-    )
-    action_train.add_argument("--config", default="config.yaml", help="путь к конфигу YAML")
-    action_train.add_argument(
-        "--db", default=None, help="БД эпохи исследования (по умолчанию ml.action.db)"
-    )
-    action_train.add_argument(
-        "--force", action="store_true", help="перезаписать каталог артефакта той же даты"
-    )
-    action_eval = subparsers.add_parser(
-        "action-eval", help="оценка сети действия: счёты, кривая эффекта, монотонность"
-    )
-    action_eval.add_argument("--config", default="config.yaml", help="путь к конфигу YAML")
     plan_eval.add_argument("--config", default="config.yaml", help="путь к конфигу YAML")
     plan_eval.add_argument("--db", default=None, help="путь БД эпохи (по умолчанию из ml: конфига)")
     return parser.parse_args(argv)
@@ -378,57 +354,6 @@ def _run_plan_eval(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_action_train(args: argparse.Namespace) -> int:
-    """Подкоманда action-train: эпоха и перечень обязательны, занятый каталог — exit 2."""
-
-    cfg = load_config(args.config)
-    db_path = Path(cfg.ml.action.db if args.db is None else args.db)
-    episodes = episodes_path_for(db_path)
-    model_dir = action_artifact_dir(cfg.ml.artifacts_root)
-    try:
-        if not db_path.is_file():
-            raise FileNotFoundError(f"нет БД эпохи исследования: {db_path}")
-        if not episodes.is_file():
-            raise FileNotFoundError(f"нет перечня эпизодов: {episodes}")
-        if model_dir.exists() and not args.force:
-            raise FileExistsError(f"каталог сети действия уже существует: {model_dir}")
-        data = collect_action_examples(db_path, episodes, cfg)
-        result = train_action_model(data, cfg.ml)
-        save_action_artifact(
-            model_dir, model=result.model, data=data, result=result, ml_cfg=cfg.ml, force=args.force
-        )
-    except (FileNotFoundError, FileExistsError, ValueError) as exc:
-        print(f"обучение сети действия прервано: {exc}", file=sys.stderr)
-        return 2
-    print(f"action-train: artifacts={model_dir}")
-    return 0
-
-
-def _run_action_eval(args: argparse.Namespace) -> int:
-    """Подкоманда action-eval: таблица в stdout и json рядом с артефактами."""
-
-    from ml.action import _load_action_net
-
-    cfg = load_config(args.config)
-    db_path = Path(cfg.ml.action.db)
-    json_path = Path(cfg.ml.artifacts_root) / "action" / f"eval-{date.today().isoformat()}.json"
-    try:
-        model_dir = latest_artifact_dir(Path(cfg.ml.artifacts_root) / "action", "mlp")
-        data = collect_action_examples(db_path, episodes_path_for(db_path), cfg)
-        model, _scalers, _mults, _ml_cfg = _load_action_net(model_dir)
-        payload = evaluate_action(data, model)
-        json_path.parent.mkdir(parents=True, exist_ok=True)
-        json_path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
-    except (FileNotFoundError, ValueError, sqlite3.Error) as exc:
-        print(f"оценка сети действия прервана: {exc}", file=sys.stderr)
-        return 2
-    print(render_action_table(payload))
-    print(f"action-eval: json={json_path}")
-    return 0
-
-
 def main(argv: list[str] | None = None) -> int:
     """Точка входа CLI: train → _run_train, sweep → _run_sweep, infer → _run_infer,
     plan-train → _run_plan_train, plan-eval → _run_plan_eval; exit 0/2."""
@@ -442,10 +367,6 @@ def main(argv: list[str] | None = None) -> int:
         return _run_plan_train(args)
     if args.command == "plan-eval":
         return _run_plan_eval(args)
-    if args.command == "action-train":
-        return _run_action_train(args)
-    if args.command == "action-eval":
-        return _run_action_eval(args)
     return _run_infer(args)
 
 

@@ -849,28 +849,6 @@ def _graded_predictor() -> type:
     return GradedPredictor
 
 
-def _graded_action_predictor() -> type:
-    """Стаб сети действия: доля надбавок убывает по cost, убывает по порогу не нужна."""
-
-    class GradedActionPredictor:
-        def __init__(self, *args: object, **kwargs: object) -> None:
-            return
-
-        def predict(self, zone_id: int, ts: datetime) -> dict[float, tuple[float, float]]:
-            # Редкий всплеск (~1/7 бакетов): при hold_min=5 доля около 0.15 уже при cost 0.3,
-            # а при большом cost выгода не окупает даже его. Доля невозрастает по cost.
-            bucket = (ts.hour * 60 + ts.minute) // 5
-            benefit = 0.8 if (zone_id * 3 + bucket) % 7 == 0 else 0.05
-            return {
-                1.0: (1.0, 20.0),
-                1.15: (1.0 - benefit, 19.0),
-                1.30: (1.0 - benefit, 18.0),
-                1.50: (1.0 - benefit, 17.0),
-            }
-
-    return GradedActionPredictor
-
-
 def _live_world_config(
     tmp_path: Path,
     *,
@@ -885,7 +863,6 @@ def _live_world_config(
     for family in ("mlp", "lstm"):
         (artifacts / f"{family}-v1-stub").mkdir(parents=True, exist_ok=True)
         (planning / f"{family}-v1-stub").mkdir(parents=True, exist_ok=True)
-    (artifacts / "action" / "mlp-v1-stub").mkdir(parents=True, exist_ok=True)
     live: dict = {
         "target": target,
         "tolerance": 0.04,
@@ -932,7 +909,6 @@ def _live_world_config(
                 "val_days": 1,
                 "test_days": 1,
                 "planning": {"artifacts_root": str(planning)},
-                "action": {"hold_min": 5},
             },
             "policy": {
                 "channel": channel,
@@ -950,7 +926,6 @@ def _patch_live_predictors(monkeypatch: pytest.MonkeyPatch) -> None:
     stub = _graded_predictor()
     monkeypatch.setattr("simulator.branches.NetworkPredictor", stub)
     monkeypatch.setattr("simulator.policy.PlanningPredictor", stub)
-    monkeypatch.setattr("simulator.branches.ActionPredictor", _graded_action_predictor())
 
 
 def test_calibrate_live_numeric_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1057,10 +1032,14 @@ def test_cli_live_writes_json_and_config(tmp_path: Path, monkeypatch: pytest.Mon
     updated = config_path.read_text(encoding="utf-8")
     assert updated != original
     # Остальной YAML — те же строки: сравниваем без строки shift.
-    skipped = ("shift:", "cost:", "signal_threshold:")
+    skipped = ("shift:",)
     orig_lines = [line for line in original.splitlines() if not line.strip().startswith(skipped)]
     new_lines = [line for line in updated.splitlines() if not line.strip().startswith(skipped)]
     assert orig_lines == new_lines
+    assert set(first_policy["families"]) == {"mlp", "lstm"}
+    assert set(first_signal["families"]) == {"mlp", "lstm"}
+    assert {row["family"] for row in first_policy["trace"]} == {"mlp", "lstm"}
+    assert all(row["family"] != "action" for row in first_policy["trace"] + first_signal["trace"])
 
     config_path.write_text(original, encoding="utf-8")
     rc_again = main(["--config", str(config_path), "--live"])
@@ -1088,31 +1067,50 @@ def test_cli_live_missing_artifacts_exit_2(tmp_path: Path) -> None:
     assert config_path.read_bytes() == original
 
 
-def test_calibrate_live_action_cost_reaches_target(
+def test_new_calibration_payloads_have_only_two_families(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Ручка c выводится к числовой цели 0.15, json содержит запись action."""
+    """Новые результаты живой калибровки содержат только mlp/lstm, без action."""
 
     _patch_live_predictors(monkeypatch)
-    cfg = _live_world_config(tmp_path, target=0.15, channel="price")
-    policy_payload, _signal_payload = calibrate_live(cfg)
-    entry = policy_payload["families"]["action"]
-    assert abs(entry["fire_rate"] - 0.15) <= cfg.policy.live_calibration.tolerance
-    assert entry["target_reached"] is True
-    assert entry["artifact_dir"]
+    cfg = _live_world_config(tmp_path, target=0.20, channel="both")
+    policy_payload, signal_payload = calibrate_live(cfg)
+    assert set(policy_payload["families"]) == {"mlp", "lstm"}
+    assert set(signal_payload["families"]) == {"mlp", "lstm"}
+    assert set(policy_payload["shift"]) == {"mlp", "lstm"}
+    assert set(signal_payload["threshold"]) == {"mlp", "lstm"}
+    for payload in (policy_payload, signal_payload):
+        assert all(row["family"] in {"mlp", "lstm"} for row in payload["trace"])
 
 
-def test_calibrate_live_missing_action_artifact(
+def test_historical_calibration_json_with_action_does_not_block_ad(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Нет артефакта сети действия — ошибка до первого прогона, json не пишется."""
+    """Старые JSON с записью action не мешают A–D и не переписываются неявно."""
 
-    cfg = _live_world_config(tmp_path, target=0.15, channel="price")
-    shutil.rmtree(Path(cfg.ml.artifacts_root) / "action")
+    _patch_live_predictors(monkeypatch)
+    cfg = _live_world_config(tmp_path, target=0.20, channel="price")
+    root = Path(cfg.ml.artifacts_root)
+    legacy_policy = {"mode": "live", "families": {"mlp": {}, "lstm": {}, "action": {}}}
+    legacy_signal = {"mode": "live", "families": {"mlp": {}, "lstm": {}, "action": {}}}
+    policy_path = root / "policy-calibration.json"
+    signal_path = root / "signal-calibration.json"
+    policy_path.write_text(json.dumps(legacy_policy), encoding="utf-8")
+    signal_path.write_text(json.dumps(legacy_signal), encoding="utf-8")
+    policy_before = policy_path.read_bytes()
+    signal_before = signal_path.read_bytes()
 
-    def _boom(*args: object, **kwargs: object) -> dict:
-        raise AssertionError("прогон не должен начинаться")
+    policy_payload, signal_payload = calibrate_live(cfg)
+    assert set(policy_payload["families"]) == {"mlp", "lstm"}
+    assert set(signal_payload["families"]) == {"mlp", "lstm"}
+    # calibrate_live не пишет файлы — исторические JSON не изменены.
+    assert policy_path.read_bytes() == policy_before
+    assert signal_path.read_bytes() == signal_before
 
-    monkeypatch.setattr("simulator.policy_calibration.run_branch_live", _boom)
-    with pytest.raises(FileNotFoundError):
-        calibrate_live(cfg)
+    config_path = tmp_path / "config.yaml"
+    _write_live_cli_config(config_path, cfg)
+    assert main(["--config", str(config_path), "--live"]) == 0
+    written_policy = json.loads(policy_path.read_text(encoding="utf-8"))
+    written_signal = json.loads(signal_path.read_text(encoding="utf-8"))
+    assert set(written_policy["families"]) == {"mlp", "lstm"}
+    assert set(written_signal["families"]) == {"mlp", "lstm"}

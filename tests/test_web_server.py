@@ -569,7 +569,6 @@ def test_api_worlds_registry(tmp_path):
         "b-reactive",
         "c-mlp",
         "d-lstm",
-        "e-action",
     ]
     assert entries[0]["label"] == EPOCH_LABEL
     assert "rng-разделения" in entries[0]["label"]
@@ -578,6 +577,28 @@ def test_api_worlds_registry(tmp_path):
     assert [entry["exists"] for entry in entries[1:]] == [False] * len(BRANCHES)
     assert [entry["label"] for entry in entries[1:]] == [spec.label for spec in BRANCHES.values()]
     assert not any(entry["active"] for entry in entries[1:])
+
+
+def test_removed_world_e_action_unknown(tmp_path):
+    """Спека web-replay-server: E — 404 для переключения и прогнозов даже со старой БД."""
+
+    worlds = tmp_path / "worlds"
+    worlds.mkdir()
+    legacy_db = worlds / "e-action.db"
+    legacy_meta = worlds / "e-action.meta.json"
+    legacy_db.write_bytes(b"legacy")
+    legacy_meta.write_text('{"branch": "e-action"}\n', encoding="utf-8")
+
+    with TestClient(
+        create_app(micro_config(), days=0.05, tick_interval=None, worlds_dir=worlds)
+    ) as client:
+        wait_filled(client, 1)
+        epoch_controller = client.app.state.replay
+        assert client.post("/api/worlds/e-action/switch").status_code == 404
+        assert client.app.state.replay is epoch_controller  # активный мир не изменился
+        assert client.get("/api/worlds/e-action/forecasts").status_code == 404
+        assert legacy_db.read_bytes() == b"legacy"
+        assert legacy_meta.read_text(encoding="utf-8") == '{"branch": "e-action"}\n'
 
 
 def test_world_switch(tmp_path):

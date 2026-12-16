@@ -56,11 +56,10 @@ epoch:
 		"from common.config import load_config; m = load_config('$(CONFIG)').ml; print(m.train_days + m.test_days)") \
 		--db $$(.venv/bin/python -c "from common.config import load_config; print(load_config('$(CONFIG)').ml.db)")
 
-# Сборка мира целиком по одному конфигу (change ml-action-model, спека
-# build-tooling): эпоха → M3 → планирование → эпоха исследования → сеть
-# действия → живая калибровка (включая ручку c ветки E) → сетка A–E →
-# plan-eval и action-eval. Каждый шаг получает `--config $(CONFIG)`,
-# остановка на первой ошибке — штатное поведение make. Дефолт — финальный мир.
+# Сборка мира целиком по одному конфигу (спека build-tooling):
+# эпоха → M3 → планирование → живая калибровка → сетка A–D → plan-eval.
+# Каждый шаг получает `--config $(CONFIG)`, остановка на первой ошибке —
+# штатное поведение make. Дефолт — финальный мир.
 # Генерация веток — последовательная, не параллельная (design: опыт e16, swap на 8 ГБ).
 world: CONFIG ?= config.final.yaml
 world:
@@ -69,14 +68,11 @@ world:
 	.venv/bin/python -m ml train --config $(CONFIG) --arch lstm
 	.venv/bin/python -m ml plan-train --config $(CONFIG) --model mlp
 	.venv/bin/python -m ml plan-train --config $(CONFIG) --model lstm
-	.venv/bin/python -m simulator.exploration --config $(CONFIG)
-	.venv/bin/python -m ml action-train --config $(CONFIG)
 	.venv/bin/python -m simulator.policy_calibration --config $(CONFIG) --live
 	.venv/bin/python -m simulator.branches --config $(CONFIG) --all \
 		--days $$(.venv/bin/python -c \
 		"from common.config import load_config; m = load_config('$(CONFIG)').ml; print(m.train_days + m.test_days)")
 	.venv/bin/python -m ml plan-eval --config $(CONFIG)
-	.venv/bin/python -m ml action-eval --config $(CONFIG)
 
 # Контроль целостности эпохи (DoD §12 плана M3): md5 CSV-выгрузок trips и
 # zone_metrics_5min первых train_days дней data/m3_epoch.db против data/taxi.db;

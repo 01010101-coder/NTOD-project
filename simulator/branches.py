@@ -49,14 +49,11 @@ from pathlib import Path
 
 from common.config import AppConfig, load_config
 from common.timeutil import add_minutes
-from ml.action import ActionPredictor
 from ml.dataset import world_start
 from ml.train import ARTIFACTS_ROOT
 from simulator.engine import Engine, Summary, TripWriter
-from simulator.exploration import signal_threshold
 from simulator.live import MinuteRecord
 from simulator.policy import (
-    ActionContour,
     LiveRowSource,
     NetworkPredictor,
     PlanningSignalContour,
@@ -181,34 +178,6 @@ def _stair_contours_factory(family: str) -> Callable[[AppConfig], ContourPair]:
     return factory
 
 
-def _action_contours(cfg: AppConfig, activation: datetime | None = None) -> ContourPair:
-    """Фабрика контуров ветки E: цена — сеть действия, сигнал — планирование MLP.
-
-    Каналы ``price`` и ``both`` поднимают :class:`ActionPredictor` до прогона
-    (нет каталога — ``FileNotFoundError``). Порог сигнала — ``policy.action``,
-    а при ``null`` — порог семейства ``mlp``.
-    """
-
-    step = cfg.engine.agg_step_min
-    channel = cfg.policy.channel
-    root = _artifacts_root(cfg)
-    price: PolicyContour | None = None
-    if channel in ("price", "both"):
-        source = LiveRowSource(agg_step_min=step)
-        predictor = ActionPredictor(source, cfg, artifacts_root=root)
-        price = ActionContour(cfg, predictor, source, activation=activation)
-    signal: PolicyContour | None = None
-    if channel in ("heatmap", "both"):
-        signal = PlanningSignalContour(
-            cfg,
-            LiveRowSource(agg_step_min=step),
-            family="mlp",
-            threshold=signal_threshold(cfg),
-            activation=activation,
-        )
-    return price, signal
-
-
 BRANCHES: dict[str, BranchSpec] = {
     "a-base": BranchSpec("a-base", "мир без политики"),
     "b-reactive": BranchSpec(
@@ -220,7 +189,6 @@ BRANCHES: dict[str, BranchSpec] = {
     "d-lstm": BranchSpec(
         "d-lstm", "ступени по прогнозу LSTM", contour_factory=_stair_contours_factory("lstm")
     ),
-    "e-action": BranchSpec("e-action", "тариф по сети действия", contour_factory=_action_contours),
 }
 
 

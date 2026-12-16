@@ -76,7 +76,6 @@ from ml.planning import (
     predict_planning_windows,
 )
 from simulator.branches import run_branch_live
-from simulator.exploration import signal_threshold
 from simulator.policy import effective_prob
 
 TOLERANCE = 0.01
@@ -112,17 +111,6 @@ _THRESHOLD_LINE_RE = re.compile(
     r"^(?P<indent>[ \t]*)threshold[ \t]*:[ \t]*\{(?P<body>[^}]*)\}(?P<tail>.*)$"
 )
 """Строка ``threshold:`` подсекции ``policy.signal`` в flow-формате."""
-
-_ACTION_FLOW_RE = re.compile(
-    r"^(?P<indent>[ \t]*)action[ \t]*:[ \t]*\{(?P<body>[^}]*)\}(?P<tail>.*)$"
-)
-"""Строка ``policy.action: {cost, signal_threshold}`` в flow-формате (dump PyYAML)."""
-
-_ACTION_COST_RE = re.compile(r"(cost[ \t]*:[ \t]*)([^,}]+)")
-"""Значение ``cost`` внутри flow-отображения ``policy.action``."""
-
-_ACTION_THRESHOLD_RE = re.compile(r"(signal_threshold[ \t]*:[ \t]*)([^,}]+)")
-"""Значение ``signal_threshold`` внутри flow-отображения ``policy.action``."""
 
 _SHIFT_KEY_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_-]*)[ \t]*:")
 """Ключ модели внутри flow-отображения строки ``shift:``/``threshold:``."""
@@ -823,87 +811,6 @@ def _replace_threshold_line(text: str, thresholds: Mapping[str, float]) -> str:
     )
 
 
-def _render_action_threshold(value: float | None) -> str:
-    """YAML-скаляр порога сигнала ветки E: ``null`` или три знака после запятой."""
-
-    if value is None:
-        return "null"
-    return f"{value:.3f}"
-
-
-def _replace_action_flow_body(body: str, cost: float, signal_threshold_value: float | None) -> str:
-    """Подставить ``cost`` и ``signal_threshold`` в тело flow-отображения."""
-
-    if _ACTION_COST_RE.search(body) is None or _ACTION_THRESHOLD_RE.search(body) is None:
-        raise ValueError(
-            "строки cost и signal_threshold подсекции policy.action не найдены —"
-            " обновите config.yaml вручную"
-        )
-    with_cost = _ACTION_COST_RE.sub(rf"\g<1>{cost:.3f}", body, count=1)
-    return _ACTION_THRESHOLD_RE.sub(
-        rf"\g<1>{_render_action_threshold(signal_threshold_value)}", with_cost, count=1
-    )
-
-
-def _replace_action_lines(text: str, cost: float, signal_threshold_value: float | None) -> str:
-    """Точечная замена ``cost`` и ``signal_threshold`` подсекции ``policy.action``."""
-
-    lines = text.splitlines(keepends=True)
-    section: str | None = None
-    in_action = False
-    action_indent = 0
-    found_cost = False
-    found_threshold = False
-    for index, line in enumerate(lines):
-        stripped = line.rstrip("\r\n")
-        top = _SECTION_RE.match(stripped)
-        if top and not stripped.startswith(" "):
-            section = top.group(1)
-            in_action = False
-            continue
-        if section != "policy":
-            continue
-        indent = len(stripped) - len(stripped.lstrip(" "))
-        body = stripped.strip()
-        eol = line[len(stripped) :]
-        # AICODE-NOTE: PyYAML dumps nested policy.action as flow; config.yaml keeps block keys.
-        flow = _ACTION_FLOW_RE.match(stripped)
-        if flow is not None:
-            new_body = _replace_action_flow_body(flow.group("body"), cost, signal_threshold_value)
-            lines[index] = f"{flow.group('indent')}action: {{{new_body}}}{flow.group('tail')}{eol}"
-            found_cost = True
-            found_threshold = True
-            in_action = False
-            continue
-        if body.startswith("action:") and indent == 2:
-            in_action = True
-            action_indent = indent
-            continue
-        if in_action and body and indent <= action_indent:
-            in_action = False
-        if not in_action:
-            continue
-        comment = ""
-        if "#" in body:
-            comment = body[body.index("#") :]
-            spacer = "  " if comment else ""
-        else:
-            spacer = ""
-        if body.startswith("cost:"):
-            lines[index] = f"{' ' * indent}cost: {cost:.3f}{spacer}{comment}{eol}"
-            found_cost = True
-        elif body.startswith("signal_threshold:"):
-            rendered = _render_action_threshold(signal_threshold_value)
-            lines[index] = f"{' ' * indent}signal_threshold: {rendered}{spacer}{comment}{eol}"
-            found_threshold = True
-    if not found_cost or not found_threshold:
-        raise ValueError(
-            "строки cost и signal_threshold подсекции policy.action не найдены —"
-            " обновите config.yaml вручную"
-        )
-    return "".join(lines)
-
-
 def update_config_threshold(config_path: str | Path, thresholds: Mapping[str, float]) -> None:
     """Обновить ``policy.signal.threshold`` конфига подобранными порогами.
 
@@ -942,8 +849,6 @@ def _guard_live_artifacts(cfg: AppConfig) -> dict[str, Path]:
         root = Path(cfg.ml.planning.artifacts_root)
         for family in FAMILIES:
             latest_planning_artifact_dir(root, family)
-    if channel in ("price", "both"):
-        dirs["action"] = latest_artifact_dir(Path(cfg.ml.artifacts_root) / "action", "mlp")
     return dirs
 
 
@@ -953,22 +858,6 @@ def _with_shift(cfg: AppConfig, family: str, delta: float) -> AppConfig:
     shift = dict(cfg.policy.shift)
     shift[family] = delta
     return cfg.model_copy(update={"policy": cfg.policy.model_copy(update={"shift": shift})})
-
-
-def _with_action_cost(cfg: AppConfig, cost: float) -> AppConfig:
-    """Копия конфига с ручкой ``policy.action.cost``."""
-
-    action = cfg.policy.action.model_copy(update={"cost": cost})
-    policy = cfg.policy.model_copy(update={"action": action})
-    return cfg.model_copy(update={"policy": policy})
-
-
-def _with_action_threshold(cfg: AppConfig, threshold: float) -> AppConfig:
-    """Копия конфига с порогом сигнала ветки E."""
-
-    action = cfg.policy.action.model_copy(update={"signal_threshold": threshold})
-    policy = cfg.policy.model_copy(update={"action": action})
-    return cfg.model_copy(update={"policy": policy})
 
 
 def _with_threshold(cfg: AppConfig, family: str, threshold: float) -> AppConfig:
@@ -1025,11 +914,8 @@ def calibrate_live(cfg: AppConfig) -> tuple[dict, dict]:
     working = cfg
     shifts = dict(cfg.policy.shift)
     thresholds = dict(cfg.policy.signal.threshold)
-    action_cost = cfg.policy.action.cost
-    action_threshold = cfg.policy.action.signal_threshold
     trace: list[dict] = []
     verified: dict[str, dict] = {}
-    verified_action = {"price_fire_rate": None, "signal_fire_rate": None}
 
     def append_trace(round_i: int, channel_name: str, family: str, fit: LiveFit) -> None:
         for value, rate in fit.trace:
@@ -1075,34 +961,6 @@ def calibrate_live(cfg: AppConfig) -> tuple[dict, dict]:
         )
         return float(rates["signal_fire_rate"])
 
-    def evaluate_action_cost(cost: float) -> float:
-        print(f"live-eval: price family=action cost={cost:.3f}", flush=True)
-        rates = run_branch_live(
-            "e-action",
-            _with_action_cost(working, cost),
-            days=days,
-            activation=activation,
-        )
-        print(
-            f"live-eval: price family=action rate={rates['price_fire_rate']}",
-            flush=True,
-        )
-        return float(rates["price_fire_rate"])
-
-    def evaluate_action_signal(threshold: float) -> float:
-        print(f"live-eval: signal family=action threshold={threshold:.3f}", flush=True)
-        rates = run_branch_live(
-            "e-action",
-            _with_action_threshold(working, threshold),
-            days=days,
-            activation=activation,
-        )
-        print(
-            f"live-eval: signal family=action rate={rates['signal_fire_rate']}",
-            flush=True,
-        )
-        return float(rates["signal_fire_rate"])
-
     for round_i in range(1, live.max_rounds + 1):
         if need_signal:
             for family in FAMILIES:
@@ -1134,34 +992,6 @@ def calibrate_live(cfg: AppConfig) -> tuple[dict, dict]:
                 shifts[family] = round(fit.value, 3)
                 working = _with_shift(working, family, shifts[family])
                 append_trace(round_i, "price", family, fit)
-        if need_price:
-            fit = fit_live(
-                evaluate_action_cost,
-                lo=0.0,
-                hi=5.0,
-                start=action_cost,
-                target=float(price_target),
-                tolerance=live.tolerance,
-                max_iter=live.max_iter,
-                increasing=False,
-            )
-            action_cost = round(fit.value, 3)
-            working = _with_action_cost(working, action_cost)
-            append_trace(round_i, "price", "action", fit)
-        if need_signal:
-            fit = fit_live(
-                evaluate_action_signal,
-                lo=0.0,
-                hi=1.0,
-                start=signal_threshold(working),
-                target=float(signal_target),
-                tolerance=live.tolerance,
-                max_iter=live.max_iter,
-                increasing=False,
-            )
-            action_threshold = round(fit.value, 3)
-            working = _with_action_threshold(working, action_threshold)
-            append_trace(round_i, "signal", "action", fit)
 
         all_ok = True
         for family in FAMILIES:
@@ -1180,19 +1010,6 @@ def calibrate_live(cfg: AppConfig) -> tuple[dict, dict]:
                 > live.tolerance
             ):
                 all_ok = False
-        verified_action = run_branch_live("e-action", working, days=days, activation=activation)
-        if (
-            need_price
-            and abs(float(verified_action["price_fire_rate"]) - float(price_target))
-            > live.tolerance
-        ):
-            all_ok = False
-        if (
-            need_signal
-            and abs(float(verified_action["signal_fire_rate"]) - float(signal_target))
-            > live.tolerance
-        ):
-            all_ok = False
         if all_ok:
             break
 
@@ -1221,28 +1038,6 @@ def calibrate_live(cfg: AppConfig) -> tuple[dict, dict]:
                 else bool(abs(float(signal_rate) - float(signal_target)) <= live.tolerance)
             ),
         }
-    action_price_rate = verified_action["price_fire_rate"]
-    action_signal_rate = verified_action["signal_fire_rate"]
-    policy_families["action"] = {
-        "cost": action_cost,
-        "fire_rate": None if action_price_rate is None else round(float(action_price_rate), 6),
-        "target_reached": (
-            False
-            if not need_price or action_price_rate is None
-            else bool(abs(float(action_price_rate) - float(price_target)) <= live.tolerance)
-        ),
-        "artifact_dir": artifact_dirs["action"].name if "action" in artifact_dirs else None,
-    }
-    signal_families["action"] = {
-        "threshold": action_threshold,
-        "fire_rate": None if action_signal_rate is None else round(float(action_signal_rate), 6),
-        "target_reached": (
-            False
-            if not need_signal or action_signal_rate is None
-            else bool(abs(float(action_signal_rate) - float(signal_target)) <= live.tolerance)
-        ),
-        "artifact_dir": artifact_dirs["action"].name if "action" in artifact_dirs else None,
-    }
 
     policy_payload = {
         "mode": "live",
@@ -1383,9 +1178,6 @@ def _live_main(args: argparse.Namespace) -> int:
             text = _replace_shift_line(text, cfg.policy.shift)
         if channel in ("heatmap", "both"):
             text = _replace_threshold_line(text, cfg.policy.signal.threshold)
-        text = _replace_action_lines(
-            text, cfg.policy.action.cost, cfg.policy.action.signal_threshold
-        )
         policy_payload, signal_payload = calibrate_live(cfg)
         if channel in ("price", "both"):
             text = _replace_shift_line(
@@ -1395,9 +1187,6 @@ def _live_main(args: argparse.Namespace) -> int:
             text = config_path.read_text(encoding="utf-8")
         if channel in ("heatmap", "both"):
             text = _replace_threshold_line(text, signal_payload["threshold"])
-        action_entry = policy_payload["families"]["action"]
-        signal_entry = signal_payload["families"]["action"]
-        text = _replace_action_lines(text, action_entry["cost"], signal_entry["threshold"])
         root = _resolve_root(cfg, args.artifacts_root)
         json_path = _write_json(policy_payload, root)
         signal_json = _write_signal_json(signal_payload, root)

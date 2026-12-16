@@ -14,7 +14,6 @@ import pytest
 from pydantic import ValidationError
 
 from common.config import (
-    ActionCfg,
     AppCfg,
     AppConfig,
     CalloutCfg,
@@ -25,7 +24,6 @@ from common.config import (
     MlCfg,
     OnlineShareCfg,
     PlanningCfg,
-    PolicyActionCfg,
     PolicyCfg,
     PolicyStairCfg,
     RepositionCfg,
@@ -849,49 +847,47 @@ def test_live_calibration_window_ge_train_days_rejected() -> None:
     assert "policy.live_calibration.window_days" in str(excinfo.value)
 
 
-def test_action_sections_default_without_subsections() -> None:
-    """Конфиг без ``ml.action`` и ``policy.action`` грузится дефолтами спеки."""
+@pytest.mark.parametrize("key_path", ["ml.action", "policy.action"])
+def test_removed_action_sections_rejected(key_path: str) -> None:
+    """Спека config-loading: явные ``ml.action``/``policy.action`` отклоняются
+    правилом неизвестных ключей с путём до ключа — без заглушек и игнорирования."""
 
-    cfg = AppConfig()
-    assert cfg.ml.action == ActionCfg()
-    assert cfg.ml.action.hold_min == 30
-    assert cfg.ml.action.mults == [1.0, 1.15, 1.30, 1.50]
-    assert cfg.ml.action.explore.coverage == pytest.approx(0.18)
-    assert cfg.ml.action.explore.duration_min == [15, 60]
-    assert cfg.ml.action.explore.base == "none"
-    assert cfg.policy.action == PolicyActionCfg(cost=0.3, signal_threshold=None)
-
-
-@pytest.mark.parametrize(
-    ("payload", "key_path"),
-    [
-        (
-            {"ml": {"action": {"explore": {"probs": [0.5, 0.25, 0.25]}}}},
-            "ml.action.explore.probs",
-        ),
-        ({"ml": {"action": {"mults": [1.15, 1.30, 1.50]}}}, "ml.action.mults"),
-        ({"ml": {"action": {"hold_min": 7}}}, "ml.action.hold_min"),
-        ({"policy": {"action": {"cost": -0.1}}}, "policy.action.cost"),
-    ],
-)
-def test_action_sections_invalid_rejected(payload: dict, key_path: str) -> None:
-    """Спека: probs не той длины, mults без 1.0, hold_min не кратен 5, cost < 0."""
-
+    section, field = key_path.split(".")
+    payload = {"ml": {"action": {}}} if section == "ml" else {"policy": {"action": {}}}
     with pytest.raises(ValidationError) as excinfo:
         AppConfig.model_validate(payload)
     assert key_path in str(excinfo.value)
+    assert "Extra inputs are not permitted" in str(excinfo.value)
+    cfg = AppConfig()
+    assert field not in type(getattr(cfg, section)).model_fields
 
 
-def test_action_reference_and_final_configs_load() -> None:
-    """Эталонный и финальный конфиги грузятся; у финального своя БД эпохи."""
+def test_reference_and_final_configs_load_without_action_sections() -> None:
+    """Эталонный и финальный YAML грузятся без удалённых секций; остальные
+    значения сохранены: M3, planning, shift, signal и live calibration."""
 
     reference = load_config(REFERENCE_CONFIG)
     final = load_config(REFERENCE_CONFIG.parent / "config.final.yaml")
-    assert reference.ml.action == ActionCfg()
-    assert reference.policy.action == PolicyActionCfg()
-    assert final.ml.action.db == "data/final/action_epoch.db"
-    assert final.policy.action.cost == pytest.approx(0.182)
-    assert final.policy.action.signal_threshold == pytest.approx(0.848)
+
+    assert reference.ml.train_days == 30
+    assert reference.ml.val_days == 2
+    assert reference.ml.test_days == 7
+    assert reference.ml.planning == PlanningCfg()
+    assert reference.policy.shift == {"mlp": -0.719, "lstm": -0.688}
+    assert reference.policy.signal.threshold == {"mlp": 0.5, "lstm": 0.5}
+    assert reference.policy.channel == "price"
+    assert reference.policy.live_calibration == LiveCalibrationCfg()
+
+    assert final.ml.db == "data/final/m3_epoch.db"
+    assert final.ml.deficit_label == "harm"
+    assert final.ml.planning.horizons_min == [60, 120]
+    assert final.ml.planning.window_min == 30
+    assert final.ml.planning.artifacts_root == "artifacts/final/planning"
+    assert final.policy.shift == {"mlp": -0.151, "lstm": -0.093}
+    assert final.policy.signal.threshold == {"mlp": 0.756, "lstm": 0.829}
+    assert final.policy.channel == "both"
+    assert final.policy.live_calibration.window_days == 7
+    assert final.policy.live_calibration.target == "reactive"
 
 
 def test_live_calibration_reference_and_final_configs_load() -> None:

@@ -10,7 +10,7 @@
 :root{
   --bg:#0b0d14; --bg2:#121624; --panel:#161b2c; --line:#262d45;
   --ink:#eef1f8; --mute:#8d96b3; --dim:#5a6382;
-  --taxi:#ffc53d; --taxi2:#ff9f1c; --teal:#3ddbd9; --red:#ff5d73; --violet:#9b8cff; --green:#5be38f; --action:#1f9d8a;
+  --taxi:#ffc53d; --taxi2:#ff9f1c; --teal:#3ddbd9; --red:#ff5d73; --violet:#9b8cff; --green:#5be38f;
   --display:'Unbounded',system-ui,sans-serif; --body:'Manrope',system-ui,sans-serif; --mono:'JetBrains Mono',ui-monospace,monospace;
 }
 *{box-sizing:border-box;margin:0;padding:0}
@@ -38,7 +38,7 @@ h2{font-family:var(--display);font-weight:600;font-size:52px;line-height:1.1;let
 h3{font-family:var(--display);font-weight:600;font-size:24px;margin-bottom:10px}
 p,li{font-size:24px;line-height:1.5;color:#c9cfe2}
 .mute{color:var(--mute)} .mono{font-family:var(--mono)}
-.hl{color:var(--taxi)} .tl{color:var(--teal)} .rd{color:var(--red)} .vi{color:var(--violet)} .gr{color:var(--green)} .ac{color:var(--action)}
+.hl{color:var(--taxi)} .tl{color:var(--teal)} .rd{color:var(--red)} .vi{color:var(--violet)} .gr{color:var(--green)}
 code{font-family:var(--mono);font-size:.86em;background:#1d2338;border:1px solid var(--line);padding:2px 8px;border-radius:6px;color:#ffd77a}
 
 .grid{display:grid;gap:26px}
@@ -245,7 +245,7 @@ ul.clean li::before{content:"";position:absolute;left:0;top:18px;width:9px;heigh
 <section class="slide">
   <div class="sec">1 · Симуляция</div>
   <div class="kicker rv">Эпоха и миры</div>
-  <h2 class="rv">37 дней данных и пять веток одной недели</h2>
+  <h2 class="rv">37 дней данных и четыре ветки одной недели</h2>
   <div class="rv">
     <div class="epoch">
       <div style="flex:28;background:linear-gradient(90deg,#7aa2ff,#9b8cff)">обучение · дни 1–28</div>
@@ -254,12 +254,11 @@ ul.clean li::before{content:"";position:absolute;left:0;top:18px;width:9px;heigh
     </div>
     <div class="mono mute" style="display:flex;justify-content:space-between;font-size:15px"><span>день 1</span><span>валидация: ранняя остановка и калибровка порогов</span><span>2–8 декабря</span></div>
   </div>
-  <div class="grid" style="margin-top:36px;grid-template-columns:repeat(5,1fr)">
+  <div class="grid" style="margin-top:36px;grid-template-columns:repeat(4,1fr)">
     <div class="card rv" style="border-top:4px solid #8d96b3"><div class="mono mute">A · база</div><h3 style="margin-top:10px">Без политики</h3><p>Контроль: тариф задаёт только среда</p></div>
     <div class="card rv" style="border-top:4px solid var(--red)"><div class="mono rd">B · реактивная</div><h3 style="margin-top:10px">По факту</h3><p>Дефицит сейчас → цена ×1.3 и сигнал водителям ×1.3</p></div>
     <div class="card rv" style="border-top:4px solid var(--violet)"><div class="mono vi">C · MLP</div><h3 style="margin-top:10px">По прогнозу MLP</h3><p>Цена ступенями по прогнозу на 15&nbsp;мин, сигнал по прогнозу на 60&nbsp;мин</p></div>
     <div class="card rv" style="border-top:4px solid var(--teal)"><div class="mono tl">D · LSTM</div><h3 style="margin-top:10px">По прогнозу LSTM</h3><p>То же самое, другая сеть</p></div>
-    <div class="card rv" style="border-top:4px solid var(--action)"><div class="mono ac">E · сеть действия</div><h3 style="margin-top:10px">По балансу J(m)</h3><p>Ступень на 30&nbsp;мин: вред плюс цена отпугнутого заказа</p></div>
   </div>
   <p class="rv mute" style="margin-top:28px;font-size:20px">Первые 30 дней ветки идентичны, политика включается с 31-го дня. Различия между мирами объясняются только решениями политики.</p>
 </section>
@@ -429,7 +428,7 @@ ul.clean li::before{content:"";position:absolute;left:0;top:18px;width:9px;heigh
   </div>
 </section>
 
-<!-- 3.3 From forecast to action -->
+<!-- 3.3 From forecast to policy -->
 <section class="slide">
   <div class="sec">3 · Модели</div>
   <div class="kicker rv">От прогноза к действию</div>
@@ -512,12 +511,11 @@ ul.clean li::before{content:"";position:absolute;left:0;top:18px;width:9px;heigh
       <tr><td><span class="dot" style="background:var(--red)"></span>B · реактивная</td><td>63 944</td><td class="pos">311 · −88%</td><td class="pos">0.22</td><td class="pos">15.00 · +5.3%</td><td class="neg">9.4%</td><td class="neg">31.3</td><td>3 565</td></tr>
       <tr><td><span class="dot" style="background:var(--violet)"></span>C · MLP</td><td>63 392</td><td>1 127 · −57%</td><td>0.72</td><td>14.68 · +3.0%</td><td>8.1%</td><td>40.4</td><td class="pos">2 254</td></tr>
       <tr class="win"><td><span class="dot" style="background:var(--teal)"></span>D · LSTM</td><td class="pos">64 331</td><td>914 · −65%</td><td>0.62</td><td>14.76 · +3.6%</td><td>7.5%</td><td>43.2</td><td>2 312</td></tr>
-      <tr><td><span class="dot" style="background:var(--action)"></span>E · действие</td><td>63 832</td><td>918 · −65%</td><td>0.61</td><td>14.75 · +3.6%</td><td>9.6%</td><td class="pos">4.7</td><td>2 040</td></tr>
     </tbody>
   </table>
   <div class="grid g2 rv" style="margin-top:30px;gap:40px">
     <p style="font-size:21px"><b class="hl">Все ветки</b> снижают необслуженность в 3–8 раз, сокращают подачу и поднимают выручку. Перевозят больше базы: вызов резерва добавляет машины в пик.</p>
-    <p style="font-size:21px"><b class="rd">Реактивная</b> спасает больше всех. E повторяет LSTM по потерям (918 против 914), но тариф почти не мигает: 4.7 переключения в сутки против 40–43 у C и D. Доля надбавки 9.6&nbsp;% у E, 9.4&nbsp;% у B, 8.1&nbsp;% / 7.5&nbsp;% у C и D.</p>
+    <p style="font-size:21px"><b class="rd">Реактивная</b> спасает больше всех. LSTM отпугивает меньше MLP и даёт лучшее отношение «спасено / срезано» (2.9 против 1.1), но по числу необслуженных всё равно уступает реакции. Доля надбавки 9.4&nbsp;% у B, 8.1&nbsp;% / 7.5&nbsp;% у C и D.</p>
   </div>
 </section>
 
@@ -536,25 +534,11 @@ ul.clean li::before{content:"";position:absolute;left:0;top:18px;width:9px;heigh
       <div class="bars" id="detBars"></div>
     </div>
   </div>
-  <div class="grid rv" style="margin-top:50px;grid-template-columns:repeat(4,1fr)">
+  <div class="grid rv" style="margin-top:50px;grid-template-columns:repeat(3,1fr)">
     <div><span class="num rd" style="font-size:48px">1,5</span><p class="mute" style="font-size:19px;margin-top:6px">спасённых на один срезанный заказ у реактивной</p></div>
     <div><span class="num vi" style="font-size:48px">1,1</span><p class="mute" style="font-size:19px;margin-top:6px">у политики на MLP</p></div>
     <div><span class="num tl" style="font-size:48px">2,9</span><p class="mute" style="font-size:19px;margin-top:6px">у политики на LSTM</p></div>
-    <div><span class="num ac" style="font-size:48px">1,6</span><p class="mute" style="font-size:19px;margin-top:6px">у сети действия</p></div>
   </div>
-</section>
-
-<!-- 4.45 Action model -->
-<section class="slide">
-  <div class="sec">4 · Результаты</div>
-  <div class="kicker rv">Сеть действия</div>
-  <h2 class="rv">Тариф выбирается по прогнозу эффекта, а не по вероятности вреда</h2>
-  <div class="grid g3" style="gap:26px">
-    <div class="card rv"><h3 class="ac">Эпизоды</h3><p>18&nbsp;% времени тариф случайно стоит на одной ступени 15–60&nbsp;мин. Так сеть видит, что бывает при ×1.15, ×1.30 и ×1.50, а не только при тарифе мира.</p></div>
-    <div class="card rv"><h3 class="ac">J(m)</h3><p>J(m) = вред(m) + c·(заказы(1) − заказы(m)). Берётся ступень с меньшим J. c = 0.182: столько единиц вреда стоит один отпугнутый заказ. Выбор держится 30&nbsp;мин.</p></div>
-    <div class="card rv"><h3 class="ac">Кривая эффекта</h3><p>На эпизодах факт вреда падает с 0.50 при ×1.0 до 0.11 при ×1.5. Прогноз идёт следом: 0.73 → 0.36. Монотонны 67&nbsp;% прогнозов.</p></div>
-  </div>
-  <p class="rv mute" style="margin-top:28px;font-size:20px">На тесте E снимает 65&nbsp;% необслуженных — как LSTM — и переключает тариф 4.7 раза в сутки вместо 40. Реакцию B (311 необслуженных, 2&nbsp;294 спасённых) она не обгоняет.</p>
 </section>
 
 <!-- 4.5 Lessons -->
@@ -581,8 +565,8 @@ ul.clean li::before{content:"";position:absolute;left:0;top:18px;width:9px;heigh
       <ul class="clean">
         <li>Ошибка спроса на 25&nbsp;% ниже наивов, на горизонте часа — лучше календаря</li>
         <li>Политика на прогнозе: −57…−65&nbsp;% необслуженных, подача короче в 2–3 раза, +3.0–3.6&nbsp;% выручки</li>
-        <li>Реактивная спасает больше; E совпадает с LSTM по потерям и почти не мигает ценой</li>
-        <li>LSTM немного лучше MLP, MLP учится в 8 раз быстрее</li>
+        <li>Реактивная спасает больше сетей; LSTM немного лучше MLP и учится в 8 раз дольше</li>
+        <li>При близком бюджете на тесте реактивная спасает больше заказов, чем политики на прогнозе</li>
       </ul>
     </div>
     <div class="card rv">
@@ -591,13 +575,12 @@ ul.clean li::before{content:"";position:absolute;left:0;top:18px;width:9px;heigh
         <li>Мир синтетический, параметры заданы по оценкам, а не по данным</li>
         <li>Финальные ветки — один seed; разброс между seed ±200 отпугнутых</li>
         <li>Выигрыш над календарём держится на шоках спроса</li>
-        <li>Эпоха исследования не повторяет состояния ветки E: там надбавка случайна</li>
+        <li>У B надбавка на тесте 9.4&nbsp;%, у MLP 8.1&nbsp;%, у LSTM 7.5&nbsp;%</li>
       </ul>
     </div>
     <div class="card rv">
       <h3 class="hl">Что дальше</h3>
       <ul class="clean">
-        <li>E уже считает вред при каждом тарифе и не обгоняет реакцию: 918 необслуженных против 311</li>
         <li>Гибрид: факт для цены, прогноз для вызова и бонусов водителям</li>
         <li>Сравнение на нескольких seed с доверительными интервалами</li>
       </ul>
@@ -773,8 +756,8 @@ ul.clean li::before{content:"";position:absolute;left:0;top:18px;width:9px;heigh
     if (s.querySelector('#fireBars'))
       renderBars(document.getElementById('fireBars'), [['B · окно',7.9,RED],['MLP · окно',7.2,MLP],['LSTM · окно',7.2,LSTM]], 12, 1, '%');
     if (s.querySelector('#savedBars')) {
-      renderBars(document.getElementById('savedBars'), [['B · реактивная',2294,RED],['C · MLP',1478,MLP],['D · LSTM',1691,LSTM],['E · действие',1687,'#1f9d8a']], 2400, 0);
-      renderBars(document.getElementById('detBars'), [['B · реактивная',1582,RED],['C · MLP',1318,MLP],['D · LSTM',592,LSTM],['E · действие',1087,'#1f9d8a']], 2400, 0);
+      renderBars(document.getElementById('savedBars'), [['B · реактивная',2294,RED],['C · MLP',1478,MLP],['D · LSTM',1691,LSTM]], 2400, 0);
+      renderBars(document.getElementById('detBars'), [['B · реактивная',1582,RED],['C · MLP',1318,MLP],['D · LSTM',592,LSTM]], 2400, 0);
     }
   }
 

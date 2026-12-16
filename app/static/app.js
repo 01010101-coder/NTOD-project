@@ -238,7 +238,7 @@
   };
 
   // Сегмент миров в шапке: «Эпоха · A · B · C · D», подсказка — метка политики.
-  const WORLD_SHORT = { 'a-base': 'A', 'b-reactive': 'B', 'c-mlp': 'C', 'd-lstm': 'D', 'e-action': 'E' };
+  const WORLD_SHORT = { 'a-base': 'A', 'b-reactive': 'B', 'c-mlp': 'C', 'd-lstm': 'D' };
   // Подсказки к кнопкам миров: зачем каждый нужен (а не технические метки веток).
   const WORLD_HINTS = {
     epoch:
@@ -248,7 +248,6 @@
     'b-reactive': 'B — реактивная политика: ×1.30 там, где дефицит уже наступил (дни 31–37)',
     'c-mlp': 'C — тариф ступенями ×1.15 / ×1.30 / ×1.50 по прогнозу MLP (дни 31–37)',
     'd-lstm': 'D — тариф ступенями ×1.15 / ×1.30 / ×1.50 по прогнозу LSTM (дни 31–37)',
-    'e-action': 'E — тариф по сети действия, удержание 30 мин (дни 31–37)',
   };
   const renderWorldSeg = () => {
     const seg = document.getElementById('world-seg');
@@ -1114,7 +1113,6 @@
     'b-reactive': '#d99a3a', // B — янтарный
     'c-mlp': '#6f9bd1', // C — голубой
     'd-lstm': '#a48fd6', // D — фиолетовый
-    'e-action': '#1f9d8a', // E — бирюзовый, отличим от A–D на светлом и тёмном фоне
   };
 
   const OUTCOME_COLUMNS = [
@@ -1359,7 +1357,7 @@
     [1.3, '#c9a227', '×1.30'],
     [1.5, '#f5c518', '×1.50'],
   ];
-  const BRANCH_LETTERS = { 'a-base': 'A', 'b-reactive': 'B', 'c-mlp': 'C', 'd-lstm': 'D', 'e-action': 'E' };
+  const BRANCH_LETTERS = { 'a-base': 'A', 'b-reactive': 'B', 'c-mlp': 'C', 'd-lstm': 'D' };
 
   const renderCompareCards = (data) => {
     const host = document.getElementById('compare-cards');
