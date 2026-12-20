@@ -127,6 +127,7 @@
     world.forecastBuckets.clear();
     world.forecastBucket = null;
     world.forecastDeficit = {};
+    world.forecastProb = {};
   };
 
   // Версия модели прогноза для окраски: Эпоха — выбранная в «Лаборатории»
@@ -969,6 +970,7 @@
   const MODEL_TITLES = [
     [/^naive-persist/, 'Как сейчас'],
     [/^naive-season/, 'Сутки назад'],
+    [/^gbdt/, 'Бустинг (GBDT)'],
     [/^mlp/, 'MLP'],
     [/^lstm/, 'LSTM'],
   ];

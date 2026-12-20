@@ -398,7 +398,7 @@
 
   const labEmptyText = (ctx, w, h) => {
     ctx.fillStyle = '#8a909c';
-    ctx.font = '13px Onest, system-ui, sans-serif';
+    ctx.font = '13px "IBM Plex Sans", system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText('нет данных', w / 2, h / 2);
@@ -449,7 +449,7 @@
     const plotH = h - LAB_PAD.top - LAB_PAD.bottom;
     const xOf = (x) => LAB_PAD.left + ((x - xMin) / (xMax - xMin)) * plotW;
     const yOf = (y) => LAB_PAD.top + plotH * (1 - (y - yMin) / (yMax - yMin));
-    ctx.font = '11px Onest, system-ui, sans-serif';
+    ctx.font = '11px "IBM Plex Mono", ui-monospace, monospace';
 
     // Полосы-заливки (дефицит) — под линиями.
     for (const band of bands) {
@@ -475,18 +475,18 @@
       ctx.fillText(fmtAxisNumber(yMax - ((yMax - yMin) * i) / 4), LAB_PAD.left - 6, y);
     }
 
-    // 5 вертикалей оси x: штампы времени или числа (loss, калибровка).
     ctx.textBaseline = 'alphabetic';
-    for (let i = 0; i <= 4; i += 1) {
-      const x = LAB_PAD.left + (plotW * i) / 4;
+    const xTicks = xIsTime && plotW < 440 ? 2 : 4;
+    for (let i = 0; i <= xTicks; i += 1) {
+      const x = LAB_PAD.left + (plotW * i) / xTicks;
       ctx.strokeStyle = 'rgba(48, 54, 66, 0.4)';
       ctx.beginPath();
       ctx.moveTo(x, LAB_PAD.top);
       ctx.lineTo(x, LAB_PAD.top + plotH);
       ctx.stroke();
       ctx.fillStyle = '#8a909c';
-      ctx.textAlign = i === 0 ? 'left' : i === 4 ? 'right' : 'center';
-      const xv = xMin + ((xMax - xMin) * i) / 4;
+      ctx.textAlign = i === 0 ? 'left' : i === xTicks ? 'right' : 'center';
+      const xv = xMin + ((xMax - xMin) * i) / xTicks;
       ctx.fillText(xIsTime ? labStamp(xv) : fmtAxisNumber(xv), x, h - 6);
     }
 
@@ -552,7 +552,7 @@
     const maxV = Math.max(...present, 1e-9) * 1.15;
     const slot = plotW / values.length;
     const barW = Math.max(slot * 0.72, 1);
-    ctx.font = '11px Onest, system-ui, sans-serif';
+    ctx.font = '11px "IBM Plex Mono", ui-monospace, monospace';
 
     // Верхняя метка шкалы и базовая линия.
     ctx.fillStyle = '#8a909c';

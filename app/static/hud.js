@@ -427,7 +427,14 @@
     ctx.fillStyle = '#7d838c';
     ctx.textBaseline = 'middle';
     const days = Math.ceil(total / 1440);
-    for (let d = 0; d < days; d += 7) ctx.fillText(`день ${d + 1}`, xOf(d * 1440), rowY.ticks);
+    for (let d = 0; d < days; d += 7) {
+      const tx = xOf(d * 1440);
+      if (tx <= w - 48) {
+        ctx.textAlign = 'left';
+        ctx.fillText(`день ${d + 1}`, tx, rowY.ticks);
+      }
+    }
+    ctx.textAlign = 'left';
     ctx.font = '11px "IBM Plex Sans", system-ui, sans-serif';
     ctx.fillStyle = '#a3a9b2';
     ctx.fillText('дефицит', 0, rowY.deficit + 3);
