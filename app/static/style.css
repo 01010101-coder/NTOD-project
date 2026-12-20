@@ -72,8 +72,8 @@ select {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 20px;
-  padding: 0 20px;
+  gap: 14px;
+  padding: 0 16px;
   border-bottom: 1px solid var(--border);
 }
 
@@ -136,8 +136,8 @@ select {
 
 .chip-pill.event { color: var(--accent); border-color: #3a3320; }
 
-.top-right { margin-left: auto; display: flex; align-items: center; gap: 16px; }
-.top-group { display: flex; align-items: center; gap: 8px; }
+.top-right { margin-left: auto; display: flex; align-items: center; gap: 10px; }
+.top-group { display: flex; align-items: center; gap: 6px; }
 .top-label { color: var(--muted); font-size: 13px; }
 
 /* Сегментированный переключатель (мир, режим, скорость). */
@@ -152,8 +152,8 @@ select {
 
 .seg button {
   height: 30px;
-  min-width: 36px;
-  padding: 0 10px;
+  min-width: 30px;
+  padding: 0 8px;
   border: 0;
   border-radius: 6px;
   background: transparent;
@@ -263,12 +263,13 @@ select {
 
 .fc-note {
   position: absolute;
-  top: 16px;
-  right: 16px;
+  top: 84px;
+  left: 16px;
   z-index: 2;
   display: flex;
   align-items: center;
   gap: 12px;
+  max-width: calc(100% - 32px);
   padding: 8px 8px 8px 14px;
   background: var(--panel);
   border: 1px solid #3a3320;
@@ -603,7 +604,7 @@ body[data-tab="compare"] .city-only { display: none; }
 .ring-meta b { font-weight: 600; }
 
 /* Карточки миров на «Сравнении». */
-.world-cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+.world-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
 
 .world-card {
   display: flex;
@@ -616,8 +617,8 @@ body[data-tab="compare"] .city-only { display: none; }
   border-radius: 8px;
 }
 
-.wc-head { display: flex; align-items: center; gap: 12px; }
-.wc-head b { display: block; font-weight: 600; }
+.wc-head { display: flex; align-items: flex-start; gap: 12px; min-height: 52px; }
+.wc-head b { display: block; font-weight: 600; line-height: 1.25; }
 .wc-head span.mono { font-size: 12px; color: var(--dim); }
 
 .wc-letter {
@@ -793,7 +794,7 @@ body[data-tab="compare"] .city-only { display: none; }
 #compare-accuracy table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 13px;
+  font-size: 12.5px;
   font-variant-numeric: tabular-nums;
 }
 
@@ -802,9 +803,21 @@ body[data-tab="compare"] .city-only { display: none; }
 #compare-accuracy th,
 #compare-accuracy td {
   border-bottom: 1px solid var(--border);
-  padding: 9px 12px;
+  padding: 8px 8px;
   text-align: right;
   white-space: nowrap;
+}
+
+#compare-table th {
+  white-space: normal;
+  line-height: 1.25;
+}
+
+#compare-table td:nth-child(2) {
+  white-space: normal;
+  min-width: 140px;
+  max-width: 210px;
+  line-height: 1.3;
 }
 
 #compare-table th,
@@ -1011,7 +1024,7 @@ body[data-tab="compare"] .city-only { display: none; }
 
 /* ── Узкие экраны ── */
 
-@media (max-width: 1400px) {
+@media (max-width: 1480px) {
   .chips, .sep { display: none; }
   #zone-card { width: 320px; }
 }
