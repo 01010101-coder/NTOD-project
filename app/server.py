@@ -54,6 +54,7 @@ from app.whatif import WhatIfError, WhatIfParams, run_whatif
 from common.config import AppConfig
 from common.timeutil import from_iso, to_iso
 from ml.dataset import DeficitRule, deficit_label
+from ml.gbdt import GBDT_VERSION
 from simulator.branches import BRANCHES, list_worlds
 from simulator.live import MinuteRecord
 from storage.schema import TABLE_FORECASTS, TABLE_ZONE_METRICS
@@ -108,6 +109,24 @@ class WorldState:
     log: ReplayLog
     controller: "ReplayController"
     fill: "FillRun | None" = None
+
+
+def _parse_query_time(value: str | None, name: str) -> datetime | None:
+    """Разобрать ISO-время query-параметра (``from``/``to``) или ответить 422.
+
+    Ревью: ``from_iso`` бросает ``ValueError`` на кривом формате — без обёртки
+    эндпойнт отвечал 500 (внутренняя ошибка) вместо 422 (ошибка клиента).
+    """
+
+    if value is None:
+        return None
+    try:
+        return from_iso(value)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{name}: ожидается время в формате «YYYY-MM-DD HH:MM:SS» ({exc})",
+        ) from exc
 
 
 def _connect_epoch(path: str) -> sqlite3.Connection | None:
@@ -759,8 +778,8 @@ def create_app(
         строк — (ts, zone_id), естественный порядок закрытия окон прогона.
         """
 
-        start = from_iso(frm) if frm is not None else None
-        stop = from_iso(to) if to is not None else None
+        start = _parse_query_time(frm, "from")
+        stop = _parse_query_time(to, "to")
         keys = (
             "zone_id",
             "requests",
@@ -827,17 +846,18 @@ def create_app(
 
     @app.get("/api/ml/models")
     def api_ml_models() -> dict:
-        """Список моделей вкладки «Лаборатория» (задача 2.1): наивы + сети.
+        """Список моделей вкладки «Лаборатория» (задача 2.1): бейзлайны + сети.
 
-        Наивы — ``SELECT DISTINCT model_version`` из ``forecasts`` (артефактов
-        у них нет), сети — каталоги ``artifacts/*/`` с валидными
-        ``metrics.json`` и непустым ``loss.json`` (кривая вшита в ответ).
-        Слияние по имени версии: версия с артефактами становится ``kind="nn"``,
-        остальные — ``kind="naive"``. Порядок: наивы, затем сети по имени.
+        Бейзлайны — ``SELECT DISTINCT model_version`` из ``forecasts`` (артефактов
+        у них нет): бустинг ``gbdt-v1`` получает ``kind="boost"``, наивы —
+        ``kind="naive"``; сети — каталоги ``artifacts/*/`` с валидными
+        ``metrics.json`` и непустым ``loss.json`` (кривая вшита в ответ,
+        ``kind="nn"``). Слияние по имени версии: версия с артефактами
+        становится ``kind="nn"``. Порядок: бейзлайны, затем сети по имени.
         Нет ни прогнозов, ни артефактов — пустой список с кодом 200.
         """
 
-        naive: list[dict] = []
+        base_models: list[dict] = []
         conn = _connect_epoch(cfg.ml.db)
         if conn is not None:
             try:
@@ -848,7 +868,13 @@ def create_app(
                 rows = []
             finally:
                 conn.close()
-            naive = [{"model_version": row["model_version"], "kind": "naive"} for row in rows]
+            base_models = [
+                {
+                    "model_version": row["model_version"],
+                    "kind": "boost" if row["model_version"] == GBDT_VERSION else "naive",
+                }
+                for row in rows
+            ]
 
         networks: list[dict] = []
         root = artifacts_root
@@ -877,8 +903,10 @@ def create_app(
                 )
         networks.sort(key=lambda entry: entry["model_version"])
         with_artifacts = {entry["model_version"] for entry in networks}
-        naive = [entry for entry in naive if entry["model_version"] not in with_artifacts]
-        return {"models": naive + networks}
+        base_models = [
+            entry for entry in base_models if entry["model_version"] not in with_artifacts
+        ]
+        return {"models": base_models + networks}
 
     @app.get("/api/ml/summary")
     def api_ml_summary() -> dict:
@@ -925,8 +953,8 @@ def create_app(
             raise HTTPException(
                 status_code=422, detail="horizon: допустимы горизонты 15 и 30 минут"
             )
-        start = from_iso(frm) if frm is not None else None
-        stop = from_iso(to) if to is not None else None
+        start = _parse_query_time(frm, "from")
+        stop = _parse_query_time(to, "to")
         rows = _epoch_forecast_rows(
             cfg.ml.db,
             zone=zone,

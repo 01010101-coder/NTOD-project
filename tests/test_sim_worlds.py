@@ -392,6 +392,33 @@ def test_generate_worlds_guard_before_any_branch(
         conn.close()
 
 
+def test_generate_worlds_guards_artifacts_before_any_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Нет артефактов M3 — FileNotFoundError до первой ветки, ни одна БД не
+    создана (ревью: раньше полусетка успевала записаться)."""
+
+    monkeypatch.setattr(branches_module, "ARTIFACTS_ROOT", tmp_path / "empty")
+    monkeypatch.setattr(branches_module, "PLANNING_ARTIFACTS_ROOT", tmp_path / "empty-planning")
+    worlds = tmp_path / "worlds"
+    with pytest.raises(FileNotFoundError, match="mlp-v1"):
+        generate_worlds(_policy_world_config(), seed=SEED, days=2, worlds_dir=worlds)
+    assert not any(worlds.glob("*.db"))
+
+
+def test_generate_worlds_guards_planning_artifacts_before_any_branch(
+    tmp_path: Path, mini_artifacts: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Артефакты M3 есть, планирования нет (гибридные ветки F/G обязательны) —
+    FileNotFoundError до первой ветки, ни одна БД не создана (ревью)."""
+
+    monkeypatch.setattr(branches_module, "PLANNING_ARTIFACTS_ROOT", tmp_path / "no-planning")
+    worlds = tmp_path / "worlds"
+    with pytest.raises(FileNotFoundError, match="plan-train"):
+        generate_worlds(_policy_world_config(), seed=SEED, days=2, worlds_dir=worlds)
+    assert not any(worlds.glob("*.db"))
+
+
 # --- задача 3.2: CLI --all ----------------------------------------------------
 
 

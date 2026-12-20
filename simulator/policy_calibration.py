@@ -54,13 +54,8 @@ import numpy as np
 from common.config import AppConfig, PolicyStairCfg, load_config
 from common.timeutil import add_minutes
 from ml.dataset import (
-    N_FEATURES,
     RET_HORIZONS_MIN,
     SqliteRowSource,
-    bucket_index,
-    build_window,
-    day_role,
-    from_bucket_index,
     world_start,
 )
 from ml.infer import (
@@ -70,9 +65,9 @@ from ml.infer import (
     predict_windows,
 )
 from ml.planning import (
+    collect_planning_examples,
     latest_planning_artifact_dir,
     load_planning_artifact,
-    planning_targets,
     predict_planning_windows,
 )
 from simulator.branches import HYBRID_BRANCHES, run_branch_live
@@ -537,56 +532,26 @@ def _signal_val_windows(
 ) -> tuple[np.ndarray, list[tuple[int, datetime]]]:
     """Окна val-примеров планирования: ``(n, steps, 17)`` и ключи (зона, ts).
 
-    Перебор повторяет сборщик обучающих примеров планирования
-    (:func:`ml.planning.collect_planning_examples`): окно истории строится
-    без утечки будущего, пара берётся только при полном окне цели — так наборы
-    пар совпадают с val-ролью сетей планирования.
+    Единый сборщик :func:`ml.planning.collect_planning_examples` (ревью: раньше
+    здесь жила копия его цикла и наборы пар могли разъехаться): роли, окно,
+    горизонты и окно цели — из снимка артефакта, пурж границы ролей — общий с
+    обучением и оценкой.
     """
 
-    zones = [zone.id for zone in cfg.city.zones]
-    step = cfg.engine.agg_step_min
-    horizons = list(snapshot.planning.horizons_min)
-    steps = int(snapshot.window_hours * 60 // step)
-    if steps <= 0:
-        raise ValueError(f"ml.window_hours={snapshot.window_hours} даёт пустое окно истории")
-    first_ts, last_ts = source.time_range()
-    from_idx = bucket_index(first_ts, step) + (steps - 1)
-    until_idx = (
-        bucket_index(last_ts, step) - (max(horizons) + snapshot.planning.window_min) // step + 1
+    splits = collect_planning_examples(
+        source,
+        zones=[zone.id for zone in cfg.city.zones],
+        start=world_start(cfg),
+        train_days=snapshot.train_days,
+        val_days=snapshot.val_days,
+        test_days=snapshot.test_days,
+        window_hours=snapshot.window_hours,
+        horizons_min=list(snapshot.planning.horizons_min),
+        window_min=snapshot.planning.window_min,
+        agg_step_min=cfg.engine.agg_step_min,
     )
-    start = world_start(cfg)
-    windows: list[np.ndarray] = []
-    keys: list[tuple[int, datetime]] = []
-    for idx in range(from_idx, until_idx + 1):
-        ts = from_bucket_index(idx, step)
-        role = day_role(
-            ts,
-            start,
-            train_days=snapshot.train_days,
-            val_days=snapshot.val_days,
-            test_days=snapshot.test_days,
-        )
-        if role != "val":
-            continue
-        for zone_id in zones:
-            window = build_window(source, zone_id, ts, window_hours=snapshot.window_hours)
-            if window is None:
-                continue
-            targets = planning_targets(
-                source,
-                zone_id,
-                ts,
-                horizons_min=horizons,
-                window_min=snapshot.planning.window_min,
-                agg_step_min=step,
-            )
-            if targets is None:
-                continue
-            windows.append(window)
-            keys.append((zone_id, ts))
-    if not windows:
-        return np.empty((0, steps, N_FEATURES), dtype=float), keys
-    return np.stack(windows), keys
+    val = splits["val"]
+    return val.windows, val.keys
 
 
 def _collect_signal_probs(
