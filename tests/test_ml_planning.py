@@ -20,12 +20,15 @@ import yaml
 from common.config import AppConfig, MlCfg
 from common.timeutil import add_minutes
 from ml.__main__ import main
+from ml.calibration import apply_platt
 from ml.dataset import (
     N_FEATURES,
     SqliteRowSource,
     bucket_index,
     collect_examples,
+    day_role,
 )
+from ml.gbdt import PLANNING_BOOST_MODEL
 from ml.planning import (
     CalendarBaseline,
     PlanningPredictor,
@@ -360,17 +363,21 @@ def test_save_planning_artifacts_roundtrip(pattern_db: Path, tmp_path: Path) -> 
     assert artifact.arch == "mlp"
     assert artifact.ml_cfg.planning.horizons_min == [60, 120]
 
-    # Артефакт на сырых окнах повторяет обученную сеть на тех же данных.
+    # Артефакт на сырых окнах повторяет откалиброванные (Platt на val) вероятности сети.
     zones = data.zones["val"][:5]
     raw = _denormalize(data, data.windows["val"][:5])
     artifact_probs = predict_planning_windows(artifact, raw, zones)
+    assert artifact.calibration is not None
+    slope, intercept = artifact.calibration
     with torch.no_grad():
-        trained_probs = result.model(
+        trained_logits = result.model(
             torch.from_numpy(data.windows["val"][:5].astype(np.float32)),
             torch.from_numpy(zones.astype(np.int64)),
-        ).prob.numpy()
+        ).logits.numpy()
+    expected = apply_platt(trained_logits, slope, intercept)
     assert artifact_probs.shape == (5, 2)
-    assert np.array_equal(artifact_probs, trained_probs)
+    assert np.allclose(artifact_probs, expected)
+    assert np.all((artifact_probs >= 0.0) & (artifact_probs <= 1.0))
 
     metrics = json.loads((model_dir / METRICS_FILE).read_text(encoding="utf-8"))
     assert metrics["model_version"] == model_dir.name
@@ -381,10 +388,55 @@ def test_save_planning_artifacts_roundtrip(pattern_db: Path, tmp_path: Path) -> 
     assert metrics["best_epoch"] == result.best_epoch
     assert set(metrics["val"]) == {"60", "120"}
     assert set(metrics["test"]) == {"60", "120"}
+    assert set(metrics["calibration"]) == {"slope", "intercept"}
+    assert metrics["calibration"]["slope"] == [float(value) for value in slope]
     for role in ("val", "test"):
         for horizon in ("60", "120"):
             assert set(metrics[role][horizon]) == {"ap", "roc_auc", "harm_top15"}
             assert 0.0 <= metrics[role][horizon]["harm_top15"] <= 1.0
+
+
+def test_predict_planning_windows_rejects_wrong_window(pattern_db: Path, tmp_path: Path) -> None:
+    """Окно другой длины (LSTM его молча приняла бы) — ValueError с числом шагов (ревью)."""
+    ml_cfg = _ml_cfg()
+    root = tmp_path / "artifacts" / "planning"
+    model_dir, _data, _result = _train_and_save(pattern_db, ml_cfg, root, "lstm")
+    artifact = load_planning_artifact(model_dir, n_zones=max(ZONES) + 1)
+    with pytest.raises(ValueError, match="12 шагов"):
+        predict_planning_windows(artifact, np.zeros((1, 24, N_FEATURES)), np.array([0]))
+    with pytest.raises(ValueError, match="форму"):
+        predict_planning_windows(artifact, np.zeros((1, 12, 5)), np.array([0]))
+
+
+def test_collect_planning_purges_role_boundary(pattern_db: Path) -> None:
+    """Пурж границы ролей: последний бакет окна цели (ts + max(H) + window_min − 5)
+    лежит в той же роли, что и ts (ревью)."""
+    ml_cfg = _ml_cfg()
+    splits = collect_planning_examples(
+        SqliteRowSource(pattern_db),
+        zones=list(ZONES),
+        start=SIM_START,
+        train_days=ml_cfg.train_days,
+        val_days=ml_cfg.val_days,
+        test_days=ml_cfg.test_days,
+        window_hours=ml_cfg.window_hours,
+        horizons_min=ml_cfg.planning.horizons_min,
+        window_min=ml_cfg.planning.window_min,
+    )
+    last_horizon = max(ml_cfg.planning.horizons_min)
+    for role in ("train", "val", "test"):
+        for _zone_id, ts in splits[role].keys:
+            end = add_minutes(ts, last_horizon + ml_cfg.planning.window_min - 5)
+            assert (
+                day_role(
+                    end,
+                    SIM_START,
+                    train_days=ml_cfg.train_days,
+                    val_days=ml_cfg.val_days,
+                    test_days=ml_cfg.test_days,
+                )
+                == role
+            )
 
 
 def _denormalize(data, normalized: np.ndarray) -> np.ndarray:
@@ -522,7 +574,7 @@ def test_score_metrics_degenerate_returns_zeros() -> None:
 
 
 def test_evaluate_table_rows(trained_pair) -> None:
-    """Сценарий «Таблица оценки»: четыре модели на каждый горизонт."""
+    """Сценарий «Таблица оценки»: пять моделей (включая бустинг) на каждый горизонт."""
 
     root, ml_cfg, db_path = trained_pair
     rows = evaluate_planning(
@@ -533,12 +585,9 @@ def test_evaluate_table_rows(trained_pair) -> None:
         artifacts_root=root,
     )
 
+    models = ("календарь", "персистентность", PLANNING_BOOST_MODEL, "mlp", "lstm")
     combinations = {(row["model"], row["horizon_min"]) for row in rows}
-    assert combinations == {
-        (model, horizon)
-        for model in ("календарь", "персистентность", "mlp", "lstm")
-        for horizon in (60, 120)
-    }
+    assert combinations == {(model, horizon) for model in models for horizon in (60, 120)}
     for row in rows:
         assert set(row) == {"model", "horizon_min", "ap", "roc_auc", "harm_top15"}
         assert 0.0 <= float(row["ap"]) <= 1.0
@@ -546,20 +595,23 @@ def test_evaluate_table_rows(trained_pair) -> None:
         assert 0.0 <= float(row["harm_top15"]) <= 1.0
 
     table = render_planning_table(rows)
-    for model in ("календарь", "персистентность", "mlp", "lstm"):
+    for model in models:
         assert model in table
     assert "harm_top15" in table
 
 
-def test_evaluate_horizon_snapshot_mismatch(trained_pair, tmp_path: Path) -> None:
-    """Горизонты артефакта, расходящиеся с конфигом, — ValueError."""
-
-    root, ml_cfg, db_path = trained_pair
-    narrower = _ml_cfg(planning={"horizons_min": [60], "window_min": 30})
+@pytest.mark.parametrize(
+    "override",
+    [{"planning": {"horizons_min": [60], "window_min": 30}}, {"window_hours": 2}],
+)
+def test_evaluate_snapshot_mismatch(trained_pair, override: dict) -> None:
+    """Снимок артефакта, расходящийся с конфигом (горизонты или окно), — ValueError."""
+    root, _ml_cfg_trained, db_path = trained_pair
+    drifted = _ml_cfg(**override)
     with pytest.raises(ValueError, match="расходятся"):
         evaluate_planning(
             SqliteRowSource(db_path),
-            narrower,
+            drifted,
             zones=list(ZONES),
             start=SIM_START,
             artifacts_root=root,
@@ -626,7 +678,7 @@ def test_cli_plan_train_and_eval(cli_env: Path, capsys) -> None:
 
     assert main(["plan-eval", "--config", str(cli_env)]) == 0
     table = capsys.readouterr().out
-    for model in ("календарь", "персистентность", "mlp", "lstm"):
+    for model in ("календарь", "персистентность", PLANNING_BOOST_MODEL, "mlp", "lstm"):
         assert table.count(model) == 2, table
     assert "horizon" in table and "AP" in table and "harm_top15" in table
     assert "60" in table and "120" in table

@@ -468,7 +468,11 @@ def collect_examples(
 
     Перебирает бакеты, где у примера есть и полная история окна, и оба таргета
     (границы берутся из :meth:`RowSource.time_range`); моменты вне ролей
-    (до train/после test) пропускаются. Пустая роль получает массивы формы
+    (до train/после test) пропускаются. Пурж границы ролей: пример остаётся,
+    только если бакет последнего таргета ``ts + max(horizons)`` лежит в той же
+    роли, что и ``ts`` (история и признаки при этом всегда из прошлого; без
+    пуржа последние 30 минут роли «подсматривали» бы метками в следующую роль —
+    например, val в test). Пустая роль получает массивы формы
     (0, …), совместимые с fit/transform. Роли считает :func:`day_role`; метка
     дефицита таргетов — правило ``label_rule`` (``ml.deficit_label``), окна и
     регрессионные таргеты от него не зависят.
@@ -492,6 +496,18 @@ def collect_examples(
         ts = from_bucket_index(idx, agg_step_min)
         role = day_role(ts, start, train_days=train_days, val_days=val_days, test_days=test_days)
         if role is None:
+            continue
+        # Пурж границы ролей: последний таргетный бакет (ts + max_horizon) обязан
+        # принадлежать той же роли; роли непрерывны по дням, поэтому промежуточные
+        # горизонты (15 мин) проверять не нужно.
+        target_role = day_role(
+            add_minutes(ts, max_horizon),
+            start,
+            train_days=train_days,
+            val_days=val_days,
+            test_days=test_days,
+        )
+        if target_role != role:
             continue
         for zone_id in zones:
             window = build_window(

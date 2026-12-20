@@ -14,8 +14,6 @@
 """
 
 import json
-import math
-import time
 from collections.abc import Callable, Sequence
 from datetime import date, datetime
 from pathlib import Path
@@ -25,7 +23,8 @@ import numpy as np
 import torch
 
 from common.config import MlCfg
-from ml.dataset import DatasetScalers, SqliteRowSource, collect_examples
+from ml.calibration import calibration_payload, fit_platt_matrix
+from ml.dataset import RET_HORIZONS_MIN, DatasetScalers, SqliteRowSource, collect_examples
 from ml.model import (
     Arch,
     LossComponents,
@@ -35,6 +34,7 @@ from ml.model import (
     deficit_pos_weight,
     set_global_seed,
 )
+from ml.train_loop import batches, fit_with_early_stopping
 
 ARTIFACTS_ROOT = Path("artifacts")
 """Корень артефактов обучения — относительный от cwd (решение 8 design.md)."""
@@ -141,13 +141,6 @@ def prepare_training_data(
     )
 
 
-def _batches(n: int, batch_size: int, order: np.ndarray | None) -> list[np.ndarray]:
-    """Срезы-батчи по ``order`` (``None`` — натуральный порядок без перемешивания)."""
-
-    seq = np.arange(n) if order is None else order
-    return [seq[start : start + batch_size] for start in range(0, n, batch_size)]
-
-
 def _batch_tensors(data: PreparedData, role: str, idx: np.ndarray) -> tuple[torch.Tensor, ...]:
     """Конвертация numpy → tensor одного батча на границе вызывающего (решение 6
     design.md change ``m3-model``): окна float32, зоны int64, таргеты float32."""
@@ -200,7 +193,7 @@ def _pass_epoch(
 
     sums = np.zeros(len(_COMPONENT_KEYS))
     n_batches = 0
-    for idx in _batches(data.windows[role].shape[0], batch_size, order):
+    for idx in batches(data.windows[role].shape[0], batch_size, order):
         windows, zones, y_requests, y_free, y_deficit = _batch_tensors(data, role, idx)
         if optimizer is not None:
             optimizer.zero_grad()
@@ -236,59 +229,34 @@ def train_model(
     model = build_model(arch, ml_cfg, n_zones=data.n_zones)
     loss_fn = MultitaskLoss(ml_cfg.cls_weight, data.pos_weight)
     optimizer = torch.optim.Adam(model.parameters(), lr=ml_cfg.lr)
-    rng = np.random.default_rng(ml_cfg.seed)
 
-    history: list[dict[str, object]] = []
-    best_state: dict[str, torch.Tensor] | None = None
-    best_total = math.inf
-    best_epoch = 0
-    stale = 0
-    started = time.perf_counter()
-
-    for epoch in range(1, ml_cfg.max_epochs + 1):
-        perm = rng.permutation(data.windows["train"].shape[0])
-        model.train()
-        train_sums, train_batches = _pass_epoch(
-            model, loss_fn, data, "train", ml_cfg.batch_size, perm, optimizer
+    def train_epoch(order: np.ndarray | None) -> dict[str, float]:
+        sums, n_batches = _pass_epoch(
+            model, loss_fn, data, "train", ml_cfg.batch_size, order, optimizer
         )
-        model.eval()
-        with torch.no_grad():
-            val_sums, val_batches = _pass_epoch(
-                model, loss_fn, data, "val", ml_cfg.batch_size, None, None
-            )
-        train_comps = _component_dict(train_sums, train_batches)
-        val_comps = _component_dict(val_sums, val_batches)
-        history.append({"epoch": epoch, "train": train_comps, "val": val_comps})
+        return _component_dict(sums, n_batches)
 
-        val_total = val_comps["total"]
-        if val_total < best_total:
-            best_total, best_epoch, stale = val_total, epoch, 0
-            best_state = {
-                name: tensor.detach().clone() for name, tensor in model.state_dict().items()
-            }
-        else:
-            stale += 1
-        if on_epoch is not None:
-            on_epoch(epoch, train_comps["total"], val_total, ml_cfg.patience - stale)
-        if stale >= ml_cfg.patience:
-            break
+    def val_epoch() -> dict[str, float]:
+        sums, n_batches = _pass_epoch(model, loss_fn, data, "val", ml_cfg.batch_size, None, None)
+        return _component_dict(sums, n_batches)
 
-    if best_state is None:
-        # NaN в данных или слишком большой ml.lr: ни одна эпоха не улучшила
-        # val-loss (NaN < x всегда ложно) — обучение не состоялось.
-        raise ValueError(
-            "обучение не состоялось: ни одна эпоха не улучшила val-loss —"
-            " проверьте данные на NaN и гиперпараметры ml.lr/ml.max_epochs"
-        )
-    model.load_state_dict(best_state)
-    model.eval()
-    best_val = history[best_epoch - 1]["val"]
+    fit = fit_with_early_stopping(
+        model,
+        n_train=data.windows["train"].shape[0],
+        primary="total",
+        max_epochs=ml_cfg.max_epochs,
+        patience=ml_cfg.patience,
+        seed=ml_cfg.seed,
+        train_epoch=train_epoch,
+        val_epoch=val_epoch,
+        on_epoch=on_epoch,
+    )
     return TrainResult(
         model=model,
-        history=history,
-        best_epoch=best_epoch,
-        best_val=dict(best_val),
-        wall_sec=time.perf_counter() - started,
+        history=fit.history,
+        best_epoch=fit.best_epoch,
+        best_val=fit.best_val,
+        wall_sec=fit.wall_sec,
     )
 
 
@@ -316,15 +284,25 @@ def save_model_artifacts(
 
     Снимок ml-секции содержит ``deficit_label`` — правило, на котором обучена
     сеть (change ``ml-harm-deficit-label``); итоговые метрики дублируют его
-    полем ``deficit_label``.
+    полем ``deficit_label``. В ``weights.pt`` и ``metrics.json`` пишется
+    ``calibration`` — Platt-поправки головы вреда, подобранные на val-роли
+    (см. :mod:`ml.calibration`): пост-хок калибровка сырой сигмоиды, искажённой
+    ``pos_weight``. Старые артефакты без ключа грузятся с тождественной
+    поправкой.
     """
 
+    calibration_record = calibration_payload(*fit_deficit_calibration(model, data))
     model_dir = Path(model_dir)
     if model_dir.exists():
         raise FileExistsError(f"каталог модели уже существует: {model_dir}")
     model_dir.mkdir(parents=True)
     torch.save(
-        {"arch": arch, "state_dict": model.state_dict(), "ml_cfg": ml_cfg.model_dump()},
+        {
+            "arch": arch,
+            "state_dict": model.state_dict(),
+            "ml_cfg": ml_cfg.model_dump(),
+            "calibration": calibration_record,
+        },
         model_dir / WEIGHTS_FILE,
     )
     data.scalers.save(model_dir / SCALERS_FILE)
@@ -342,10 +320,33 @@ def save_model_artifacts(
         "best_epoch": result.best_epoch,
         "best_val": result.best_val,
         "ml_cfg": ml_cfg.model_dump(),
+        "calibration": calibration_record,
         "wall_sec": result.wall_sec,
     }
     with open(model_dir / METRICS_FILE, "w", encoding="utf-8") as fh:
         json.dump(metrics, fh, ensure_ascii=False, indent=2)
+
+
+def _val_deficit_logits(model: MultiTaskNet, data: PreparedData) -> np.ndarray:
+    """Логиты головы вреда на val-роли: батчи без градиентов в ``eval``-режиме."""
+
+    model.eval()
+    logits: list[np.ndarray] = []
+    with torch.no_grad():
+        for idx in batches(data.windows["val"].shape[0], SWEEP_BATCH_SIZE, None):
+            windows, zones = _batch_tensors(data, "val", idx)[:2]
+            logits.append(model(windows, zones).deficit_logits.numpy())
+    if not logits:
+        return np.empty((0, len(RET_HORIZONS_MIN)))
+    return np.concatenate(logits)
+
+
+def fit_deficit_calibration(
+    model: MultiTaskNet, data: PreparedData
+) -> tuple[np.ndarray, np.ndarray]:
+    """Platt-поправки вероятности вреда по val-роли: ``(slope, intercept)`` формы ``(2,)``."""
+
+    return fit_platt_matrix(_val_deficit_logits(model, data), data.deficit["val"])
 
 
 def val_mae_requests(model: MultiTaskNet, data: PreparedData) -> float:
@@ -358,7 +359,7 @@ def val_mae_requests(model: MultiTaskNet, data: PreparedData) -> float:
     model.eval()
     preds: list[np.ndarray] = []
     with torch.no_grad():
-        for idx in _batches(data.windows["val"].shape[0], SWEEP_BATCH_SIZE, None):
+        for idx in batches(data.windows["val"].shape[0], SWEEP_BATCH_SIZE, None):
             windows, zones = _batch_tensors(data, "val", idx)[:2]
             preds.append(model(windows, zones).pred_requests.numpy())
     pred = np.concatenate(preds)

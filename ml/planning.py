@@ -11,15 +11,18 @@ window_min)``, горизонты H — ``ml.planning.horizons_min`` (дефол
 Модуль содержит полный конвейер: сбор примеров по ролям дней
 (:func:`collect_planning_examples`), обучение BCE с ``pos_weight`` по горизонтам
 (:func:`train_planning`), артефакты версии
-(:func:`save_planning_artifacts`), бейзлайны календаря и персистентности и
-таблицу метрик (:func:`evaluate_planning`) и прогнозист живого контура
-(:class:`PlanningPredictor`). Артефакты лежат в отдельном корне
-``ml.planning.artifacts_root`` (дефолт ``artifacts/planning``), чтобы
-``ml.infer.latest_artifact_dir`` M3 их не подхватывал.
+(:func:`save_planning_artifacts`), бейзлайны календаря, персистентности и
+бустинга (:mod:`ml.gbdt`), таблицу метрик (:func:`evaluate_planning`) и
+прогнозист живого контура (:class:`PlanningPredictor`). Артефакты лежат в
+отдельном корне ``ml.planning.artifacts_root`` (дефолт ``artifacts/planning``),
+чтобы ``ml.infer.latest_artifact_dir`` M3 их не подхватывал.
+
+Вероятности входа в артефакте калибруются пост-хок (Platt, :mod:`ml.calibration`)
+на val-роли и сохраняются в ``weights.pt``/``metrics.json``; у старых
+артефактов без ключа ``calibration`` применяется сырая сигмоида.
 """
 
 import json
-import math
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -33,6 +36,12 @@ from torch.nn import functional as F
 
 from common.config import AppConfig, MlCfg
 from common.timeutil import add_minutes
+from ml.calibration import (
+    apply_platt,
+    calibration_from_payload,
+    calibration_payload,
+    fit_platt_matrix,
+)
 from ml.dataset import (
     N_FEATURES,
     DatasetScalers,
@@ -43,8 +52,17 @@ from ml.dataset import (
     day_role,
     from_bucket_index,
 )
-from ml.model import TRUNK_OUTPUT_DIM, Arch, LSTMTrunk, MLPTrunk, set_global_seed
+from ml.gbdt import PLANNING_BOOST_MODEL, fit_planning_boost
+from ml.model import (
+    AGG_STEP_MIN,
+    TRUNK_OUTPUT_DIM,
+    Arch,
+    LSTMTrunk,
+    MLPTrunk,
+    set_global_seed,
+)
 from ml.train import METRICS_FILE, SCALERS_FILE, WEIGHTS_FILE
+from ml.train_loop import batches, fit_with_early_stopping
 
 PLANNING_INFER_BATCH_SIZE = 4096
 """Батч инференса планирования (без градиентов — крупнее обучающего, как в M3)."""
@@ -58,8 +76,8 @@ TOP_HARM_PERCENTILE = 100.0 * (1.0 - TOP_HARM_SHARE)
 PERSIST_WINDOW_MIN = 60
 """Окно персистентного бейзлайна: потери зоны за последний час до ts."""
 
-PLANNING_MODELS = ("календарь", "персистентность", "mlp", "lstm")
-"""Порядок моделей в таблице оценки (спека «Таблица оценки»)."""
+PLANNING_MODELS = ("календарь", "персистентность", PLANNING_BOOST_MODEL, "mlp", "lstm")
+"""Порядок моделей в таблице оценки (спека «Таблица оценки» + бустинг ревью)."""
 
 _ROLES = ("train", "val", "test")
 
@@ -148,8 +166,10 @@ def collect_planning_examples(
     совпадают для тех же пар (зона, ts)); роли дней — :func:`ml.dataset.day_role`.
     Первый ts — с полной историей окна, последний — такой, что последний бакет
     цели ``ts + max(H) + window_min − шаг`` ещё существует; примеры с дырой в
-    цели пропускаются (спека «Край эпохи»). Пустая роль получает массивы формы
-    (0, …), совместимые с fit/transform.
+    цели пропускаются (спека «Край эпохи»). Пурж границы ролей: пример остаётся,
+    только если последний бакет цели лежит в той же роли, что и ``ts`` (иначе
+    последние бакеты роли подсматривали бы метками в следующую роль). Пустая
+    роль получает массивы формы (0, …), совместимые с fit/transform.
     """
 
     horizons = tuple(int(horizon) for horizon in horizons_min)
@@ -175,6 +195,17 @@ def collect_planning_examples(
         ts = from_bucket_index(idx, agg_step_min)
         role = day_role(ts, start, train_days=train_days, val_days=val_days, test_days=test_days)
         if role is None:
+            continue
+        # Пурж границы ролей: последний бакет окна цели обязан лежать в той же роли.
+        target_end = add_minutes(ts, max_horizon + window_min - agg_step_min)
+        target_role = day_role(
+            target_end,
+            start,
+            train_days=train_days,
+            val_days=val_days,
+            test_days=test_days,
+        )
+        if target_role != role:
             continue
         for zone_id in zones:
             window = build_window(
@@ -374,13 +405,6 @@ class PlanningTrainResult(NamedTuple):
     best_val: dict[str, float]
 
 
-def _batches(n: int, batch_size: int, order: np.ndarray | None) -> list[np.ndarray]:
-    """Срезы-батчи по ``order`` (``None`` — натуральный порядок без перемешивания)."""
-
-    seq = np.arange(n) if order is None else order
-    return [seq[start : start + batch_size] for start in range(0, n, batch_size)]
-
-
 def _batch_tensors(data: PlanningData, role: str, idx: np.ndarray) -> tuple[Tensor, Tensor, Tensor]:
     """numpy → tensor одного батча на границе вызывающего (окна float32, зоны int64)."""
 
@@ -403,7 +427,7 @@ def _pass_epoch(
 
     pos_weight = torch.as_tensor(data.pos_weight, dtype=torch.float32)
     losses: list[float] = []
-    for idx in _batches(data.windows[role].shape[0], batch_size, order):
+    for idx in batches(data.windows[role].shape[0], batch_size, order):
         windows, zones, labels = _batch_tensors(data, role, idx)
         if optimizer is not None:
             optimizer.zero_grad()
@@ -437,53 +461,29 @@ def train_planning(
     set_global_seed(ml_cfg.seed)
     model = build_planning_model(arch, ml_cfg, n_zones=data.n_zones)
     optimizer = torch.optim.Adam(model.parameters(), lr=ml_cfg.lr)
-    rng = np.random.default_rng(ml_cfg.seed)
 
-    history: list[dict[str, object]] = []
-    best_state: dict[str, torch.Tensor] | None = None
-    best_total = math.inf
-    best_epoch = 0
-    stale = 0
+    def train_epoch(order: np.ndarray | None) -> dict[str, float]:
+        return {"bce": _pass_epoch(model, data, "train", ml_cfg.batch_size, order, optimizer)}
 
-    for epoch in range(1, ml_cfg.max_epochs + 1):
-        perm = rng.permutation(data.windows["train"].shape[0])
-        model.train()
-        train_bce = _pass_epoch(model, data, "train", ml_cfg.batch_size, perm, optimizer)
-        model.eval()
-        with torch.no_grad():
-            val_bce = _pass_epoch(model, data, "val", ml_cfg.batch_size, None, None)
-        entry = {
-            "epoch": epoch,
-            "train": {"bce": train_bce},
-            "val": {"bce": val_bce},
-        }
-        history.append(entry)
+    def val_epoch() -> dict[str, float]:
+        return {"bce": _pass_epoch(model, data, "val", ml_cfg.batch_size, None, None)}
 
-        if val_bce < best_total:
-            best_total, best_epoch, stale = val_bce, epoch, 0
-            best_state = {
-                name: tensor.detach().clone() for name, tensor in model.state_dict().items()
-            }
-        else:
-            stale += 1
-        if on_epoch is not None:
-            on_epoch(epoch, train_bce, val_bce, ml_cfg.patience - stale)
-        if stale >= ml_cfg.patience:
-            break
-
-    if best_state is None:
-        # NaN в данных или слишком большой ml.lr: ни одна эпоха не улучшила val.
-        raise ValueError(
-            "обучение не состоялось: ни одна эпоха не улучшила val-loss —"
-            " проверьте данные на NaN и гиперпараметры ml.lr/ml.max_epochs"
-        )
-    model.load_state_dict(best_state)
-    model.eval()
+    fit = fit_with_early_stopping(
+        model,
+        n_train=data.windows["train"].shape[0],
+        primary="bce",
+        max_epochs=ml_cfg.max_epochs,
+        patience=ml_cfg.patience,
+        seed=ml_cfg.seed,
+        train_epoch=train_epoch,
+        val_epoch=val_epoch,
+        on_epoch=on_epoch,
+    )
     return PlanningTrainResult(
         model=model,
-        history=history,
-        best_epoch=best_epoch,
-        best_val=dict(history[best_epoch - 1]["val"]),
+        history=fit.history,
+        best_epoch=fit.best_epoch,
+        best_val=fit.best_val,
     )
 
 
@@ -493,13 +493,16 @@ def train_planning(
 
 
 class PlanningArtifact(NamedTuple):
-    """Восстановленный артефакт: сеть в ``eval``-режиме, scaler'ы и снимок ``ml``."""
+    """Восстановленный артефакт: сеть в ``eval``-режиме, scaler'ы, снимок ``ml``
+    и Platt-поправки вероятности вреда ``(slope, intercept)`` формы ``(h,)``
+    или ``None`` у старых артефактов без калибровки."""
 
     model_version: str
     arch: Arch
     ml_cfg: MlCfg
     model: PlanningNet
     scalers: DatasetScalers
+    calibration: tuple[np.ndarray, np.ndarray] | None = None
 
 
 def latest_planning_artifact_dir(artifacts_root: str | Path, family: str) -> Path:
@@ -523,6 +526,8 @@ def load_planning_artifact(model_dir: str | Path, *, n_zones: int) -> PlanningAr
     живого конфига: защита от дрейфа, прецедент ``ml.infer``); нормализация —
     scaler'ы каталога; ``model_version`` — имя каталога. ``n_zones`` (ёмкость
     эмбеддинга) — параметр окружения, берётся из города конфига.
+    ``calibration`` — Platt-поправки из ``weights.pt``; ключа нет (старый
+    артефакт) — ``None`` (сырая сигмоида).
     """
 
     model_dir = Path(model_dir)
@@ -539,6 +544,9 @@ def load_planning_artifact(model_dir: str | Path, *, n_zones: int) -> PlanningAr
         ml_cfg=ml_cfg,
         model=model,
         scalers=DatasetScalers.load(model_dir / SCALERS_FILE),
+        calibration=calibration_from_payload(
+            blob.get("calibration"), len(ml_cfg.planning.horizons_min)
+        ),
     )
 
 
@@ -547,24 +555,34 @@ def predict_planning_windows(
 ) -> np.ndarray:
     """Батч-прогон сети планирования на сырых окнах: (n, n_horizons) вероятностей.
 
-    Окна нормализуются scaler'ами артефакта; прогноз — батчи без градиентов в
-    ``eval``-режиме сети (общий путь walk-forward оценки и живого контура).
+    Окна нормализуются scaler'ами артефакта и проверяются против снимка:
+    форма ``(n, steps, 17)``, число шагов = ``window_hours`` обучения (ревью:
+    LSTM без проверки молча приняла бы окно другой длины). Прогноз — батчи без
+    градиентов в ``eval``-режиме; вероятность калибруется Platt-поправками
+    артефакта (у старых артефактов — сырая сигмоида).
     """
 
-    n = windows.shape[0]
+    windows = np.asarray(windows)
+    expected_steps = int(artifact.ml_cfg.window_hours * 60 // AGG_STEP_MIN)
+    if windows.ndim != 3 or windows.shape[2] != N_FEATURES:
+        raise ValueError(
+            f"окна обязаны иметь форму (n, steps, {N_FEATURES}), получено {windows.shape}"
+        )
+    if windows.shape[1] != expected_steps:
+        raise ValueError(
+            f"окно обязано иметь {expected_steps} шагов (window_hours="
+            f"{artifact.ml_cfg.window_hours} из снимка {artifact.model_version}),"
+            f" получено {windows.shape[1]}"
+        )
     zone_arr = np.asarray(zones, dtype=np.int64)
-    probs: list[np.ndarray] = []
-    with torch.no_grad():
-        for lo in range(0, n, PLANNING_INFER_BATCH_SIZE):
-            batch = slice(lo, lo + PLANNING_INFER_BATCH_SIZE)
-            windows_t = torch.from_numpy(
-                artifact.scalers.transform_windows(windows[batch]).astype(np.float32)
-            )
-            zones_t = torch.from_numpy(zone_arr[batch])
-            probs.append(artifact.model(windows_t, zones_t).prob.numpy())
-    if not probs:
+    if zone_arr.shape != (windows.shape[0],):
+        raise ValueError(
+            f"зоны обязаны иметь форму ({windows.shape[0]},), получено {zone_arr.shape}"
+        )
+    if windows.shape[0] == 0:
         return np.empty((0, len(artifact.ml_cfg.planning.horizons_min)))
-    return np.concatenate(probs)
+    norm = artifact.scalers.transform_windows(windows)
+    return _predict_normalized(artifact.model, norm, zone_arr, artifact.calibration)
 
 
 def _role_metrics(
@@ -574,34 +592,68 @@ def _role_metrics(
     windows: np.ndarray,
     zones: np.ndarray,
     horizons_min: Sequence[int],
+    *,
+    calibration: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> dict[str, dict[str, float]]:
     """AP, ROC-AUC и доля вреда топ-15 % сети на роли — для ``metrics.json``.
 
-    ``windows`` — уже нормализованные окна роли (как в :class:`PlanningData`).
+    ``windows`` — уже нормализованные окна роли (как в :class:`PlanningData`);
+    ``calibration`` — Platt-поправки, с которыми считает инференс артефакта.
     """
 
     if windows.shape[0] == 0:
         return {}
-    probs = _predict_normalized(model, windows, zones)
+    probs = _predict_normalized(model, windows, zones, calibration)
     return {
         str(horizon): score_metrics(labels[:, k], probs[:, k], harm_sums[:, k])
         for k, horizon in enumerate(horizons_min)
     }
 
 
-def _predict_normalized(model: PlanningNet, windows: np.ndarray, zones: np.ndarray) -> np.ndarray:
-    """Вероятности (n, n_horizons) по уже нормализованным окнам."""
+def _predict_normalized(
+    model: PlanningNet,
+    windows: np.ndarray,
+    zones: np.ndarray,
+    calibration: tuple[np.ndarray, np.ndarray] | None = None,
+) -> np.ndarray:
+    """Вероятности (n, n_horizons) по уже нормализованным окнам.
 
-    probs: list[np.ndarray] = []
+    ``calibration`` — Platt-поправки ``(slope, intercept)``; ``None`` — сырая
+    сигмоида (тождественное преобразование, поведение старых артефактов).
+    """
+
+    logits: list[np.ndarray] = []
     with torch.no_grad():
         for lo in range(0, windows.shape[0], PLANNING_INFER_BATCH_SIZE):
             batch = slice(lo, lo + PLANNING_INFER_BATCH_SIZE)
             windows_t = torch.from_numpy(windows[batch].astype(np.float32))
             zones_t = torch.from_numpy(np.asarray(zones[batch], dtype=np.int64))
-            probs.append(model(windows_t, zones_t).prob.numpy())
-    if not probs:
+            logits.append(model(windows_t, zones_t).logits.numpy())
+    if not logits:
         return np.empty((0, 0))
-    return np.concatenate(probs)
+    raw = np.concatenate(logits)
+    if calibration is None:
+        slope = np.ones(raw.shape[1], dtype=float)
+        intercept = np.zeros(raw.shape[1], dtype=float)
+    else:
+        slope, intercept = calibration
+    return apply_platt(raw, slope, intercept)
+
+
+def _val_logits(model: PlanningNet, data: PlanningData) -> np.ndarray:
+    """Логиты сети планирования на val-роли (нормализованные окна ``PlanningData``)."""
+
+    model.eval()
+    logits: list[np.ndarray] = []
+    with torch.no_grad():
+        for lo in range(0, data.windows["val"].shape[0], PLANNING_INFER_BATCH_SIZE):
+            batch = slice(lo, lo + PLANNING_INFER_BATCH_SIZE)
+            windows_t = torch.from_numpy(data.windows["val"][batch].astype(np.float32))
+            zones_t = torch.from_numpy(data.zones["val"][batch].astype(np.int64))
+            logits.append(model(windows_t, zones_t).logits.numpy())
+    if not logits:
+        return np.empty((0, data.labels["val"].shape[1]))
+    return np.concatenate(logits)
 
 
 def save_planning_artifacts(
@@ -616,19 +668,28 @@ def save_planning_artifacts(
 ) -> None:
     """Записать каталог артефакта (задача 3.1): weights.pt, scalers.pkl, metrics.json.
 
-    ``weights.pt`` хранит архитектуру, ``state_dict`` и снимок секции ``ml``
-    (включая ``planning``); ``metrics.json`` — метрики val и test (AP, ROC-AUC,
-    доля вреда в топ-15 %) по горизонтам и итоги обучения. Зависимых от времени
-    полей (wall time) в ``metrics.json`` нет: два обучения с одним seed дают
-    побайтово равный файл. Существующий каталог — ``FileExistsError`` до записи.
+    ``weights.pt`` хранит архитектуру, ``state_dict``, снимок секции ``ml``
+    (включая ``planning``) и ``calibration`` — Platt-поправки вероятности вреда,
+    подобранные на val-роли (:mod:`ml.calibration`); ``metrics.json`` — метрики
+    val и test (AP, ROC-AUC, доля вреда в топ-15 %) по горизонтам, поправки и
+    итоги обучения. Зависимых от времени полей (wall time) в ``metrics.json``
+    нет: два обучения с одним seed дают побайтово равный файл. Существующий
+    каталог — ``FileExistsError`` до записи.
     """
 
+    calibration = fit_platt_matrix(_val_logits(model, data), data.labels["val"])
+    calibration_record = calibration_payload(*calibration)
     model_dir = Path(model_dir)
     if model_dir.exists():
         raise FileExistsError(f"каталог артефакта уже существует: {model_dir}")
     model_dir.mkdir(parents=True)
     torch.save(
-        {"arch": family, "state_dict": model.state_dict(), "ml_cfg": ml_cfg.model_dump()},
+        {
+            "arch": family,
+            "state_dict": model.state_dict(),
+            "ml_cfg": ml_cfg.model_dump(),
+            "calibration": calibration_record,
+        },
         model_dir / WEIGHTS_FILE,
     )
     data.scalers.save(model_dir / SCALERS_FILE)
@@ -647,6 +708,7 @@ def save_planning_artifacts(
         "best_epoch": result.best_epoch,
         "best_val": result.best_val,
         "ml_cfg": ml_cfg.model_dump(),
+        "calibration": calibration_record,
     }
     for role in ("val", "test"):
         metrics[role] = _role_metrics(
@@ -656,6 +718,7 @@ def save_planning_artifacts(
             data.windows[role],
             data.zones[role],
             horizons,
+            calibration=calibration,
         )
     with open(model_dir / METRICS_FILE, "w", encoding="utf-8") as fh:
         json.dump(metrics, fh, ensure_ascii=False, indent=2)
@@ -787,12 +850,14 @@ def evaluate_planning(
 ) -> list[dict[str, object]]:
     """Таблица оценки планирования на test-роли эпохи (задача 4.1).
 
-    Бейзлайны: календарь (fit на train-днях) и персистентность (потери за
-    последний час); сети — свежайшие артефакты ``mlp`` и ``lstm`` из
-    ``artifacts_root``. Для каждого горизонта — строка каждой из четырёх
-    моделей с AP, ROC-AUC и долей вреда в топ-15 % скоров. Расхождение
-    горизонтов снимка артефакта и живого конфига — ``ValueError`` (колонки
-    таблицы разошлись бы).
+    Бейзлайны: календарь (fit на train-днях), персистентность (потери за
+    последний час) и бустинг (:func:`ml.gbdt.fit_planning_boost`, обучение на
+    train-окнах той же роли); сети — свежайшие артефакты ``mlp`` и ``lstm`` из
+    ``artifacts_root``. Для каждого горизонта — строка каждой модели с AP,
+    ROC-AUC и долей вреда в топ-15 % скоров. Снимок артефакта сети обязан
+    совпадать с живым конфигом по ролям, окну, горизонтам и окну цели — иначе
+    ``ValueError`` (окно другого размера LSTM молча приняла бы, а колонки
+    таблицы разошлись бы; ревью).
     """
 
     plans = list(ml_cfg.planning.horizons_min)
@@ -813,6 +878,11 @@ def evaluate_planning(
             "роль test пуста (0 примеров) — проверьте БД эпохи и границы ролей"
             f" ml.train_days={ml_cfg.train_days}, ml.test_days={ml_cfg.test_days}"
         )
+    if splits["train"].windows.shape[0] == 0:
+        raise ValueError(
+            "роль train пуста (0 примеров) — бустинг планирования не обучить;"
+            f" проверьте ml.train_days={ml_cfg.train_days}, ml.val_days={ml_cfg.val_days}"
+        )
 
     calendar = CalendarBaseline.fit(splits["train"].keys, splits["train"].labels)
     scores: dict[str, np.ndarray] = {
@@ -828,19 +898,43 @@ def evaluate_planning(
     }
 
     n_zones = max(zones) + 1
+    test_zones = np.array([zone_id for zone_id, _ in test.keys], dtype=np.int64)
+    train_zones = np.array([zone_id for zone_id, _ in splits["train"].keys], dtype=np.int64)
+    boost = fit_planning_boost(
+        splits["train"].windows,
+        train_zones,
+        splits["train"].labels,
+        n_zones=n_zones,
+        seed=ml_cfg.seed,
+    )
+    scores[PLANNING_BOOST_MODEL] = boost.predict(test.windows, test_zones)
+
+    live_snapshot = (
+        ml_cfg.train_days,
+        ml_cfg.val_days,
+        ml_cfg.test_days,
+        ml_cfg.window_hours,
+        tuple(plans),
+        ml_cfg.planning.window_min,
+    )
     for family in ("mlp", "lstm"):
         artifact = load_planning_artifact(
             latest_planning_artifact_dir(artifacts_root, family), n_zones=n_zones
         )
-        snapshot = list(artifact.ml_cfg.planning.horizons_min)
-        if snapshot != plans:
-            raise ValueError(
-                f"горизонты артефакта {artifact.model_version} {snapshot} расходятся"
-                f" с ml.planning.horizons_min {plans} — переобучите сети"
-            )
-        scores[family] = predict_planning_windows(
-            artifact, test.windows, [zone_id for zone_id, _ in test.keys]
+        artifact_snapshot = (
+            artifact.ml_cfg.train_days,
+            artifact.ml_cfg.val_days,
+            artifact.ml_cfg.test_days,
+            artifact.ml_cfg.window_hours,
+            tuple(artifact.ml_cfg.planning.horizons_min),
+            artifact.ml_cfg.planning.window_min,
         )
+        if artifact_snapshot != live_snapshot:
+            raise ValueError(
+                f"снимок артефакта {artifact.model_version} {artifact_snapshot} расходятся"
+                f" с конфигом {live_snapshot} — переобучите сети одним запуском plan-train"
+            )
+        scores[family] = predict_planning_windows(artifact, test.windows, test_zones)
 
     rows: list[dict[str, object]] = []
     for k, horizon in enumerate(plans):

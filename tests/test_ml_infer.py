@@ -24,6 +24,7 @@ from common.config import AppConfig, MlCfg
 from ml.__main__ import main
 from ml.baselines import NAIVE_PERSIST_V1, NAIVE_SEASON_V1
 from ml.dataset import SqliteRowSource, collect_examples
+from ml.gbdt import GBDT_VERSION
 from ml.infer import (
     load_model_artifact,
     run_inference,
@@ -475,9 +476,10 @@ def test_naive_season_silently_skips_missing_yesterday(pattern_db: Path, tmp_pat
 # ---------------------------------------------------------------------------
 
 
-def test_run_all_writes_four_versions(pattern_db: Path, artifacts_root: Path) -> None:
-    """Прогон «all» на эпохе с артефактами обеих архитектур пишет четыре версии
-    и возвращает счётчики строк (все — по две строки на пару test-роли)."""
+def test_run_all_writes_five_versions(pattern_db: Path, artifacts_root: Path) -> None:
+    """Прогон «all» на эпохе с артефактами обеих архитектур пишет пять версий
+    (два наива, бустинг `gbdt-v1` и две сети) и возвращает счётчики строк
+    (все — по две строки на пару test-роли)."""
     cfg = AppConfig()
 
     source = SqliteRowSource(pattern_db)
@@ -491,6 +493,7 @@ def test_run_all_writes_four_versions(pattern_db: Path, artifacts_root: Path) ->
     assert [version.model_version for version in versions] == [
         NAIVE_PERSIST_V1,
         NAIVE_SEASON_V1,
+        GBDT_VERSION,
         "mlp-v1-2026-01-01",
         "lstm-v1-2026-01-01",
     ]
@@ -498,34 +501,31 @@ def test_run_all_writes_four_versions(pattern_db: Path, artifacts_root: Path) ->
 
 
 def test_run_is_idempotent_and_scoped(pattern_db: Path, artifacts_root: Path) -> None:
-    """Повторный прогон даёт те же строки и числа без удвоения; прогон
-    подмножества семейств не трогает версии вне прогона."""
+    """Повторный прогон даёт те же строки и числа без удвоения (включая
+    детерминированный бустинг); прогон подмножества семейств не трогает версии
+    вне прогона."""
     conn = connect(str(pattern_db))
     source = SqliteRowSource(pattern_db)
+    scoped = (NAIVE_PERSIST_V1, NAIVE_SEASON_V1, GBDT_VERSION, "mlp-v1-2026-01-01")
     try:
         run_inference(source, conn, cfg=AppConfig(), models="all", artifacts_root=artifacts_root)
-        first = {
-            version: _stored_rows(pattern_db, version)
-            for version in (NAIVE_PERSIST_V1, NAIVE_SEASON_V1, "mlp-v1-2026-01-01")
-        }
+        first = {version: _stored_rows(pattern_db, version) for version in scoped}
         run_inference(source, conn, cfg=AppConfig(), models="all", artifacts_root=artifacts_root)
-        second = {
-            version: _stored_rows(pattern_db, version)
-            for version in (NAIVE_PERSIST_V1, NAIVE_SEASON_V1, "mlp-v1-2026-01-01")
-        }
+        second = {version: _stored_rows(pattern_db, version) for version in scoped}
         assert first == second
 
         run_inference(source, conn, cfg=AppConfig(), models="mlp", artifacts_root=artifacts_root)
         assert _stored_rows(pattern_db, NAIVE_PERSIST_V1) == first[NAIVE_PERSIST_V1]
         assert _stored_rows(pattern_db, NAIVE_SEASON_V1) == first[NAIVE_SEASON_V1]
+        assert _stored_rows(pattern_db, GBDT_VERSION) == first[GBDT_VERSION]
         assert len(_stored_rows(pattern_db, "lstm-v1-2026-01-01")) > 0  # lstm не в прогоне — цел
     finally:
         conn.close()
 
 
-def test_run_colocates_four_versions(pattern_db: Path, artifacts_root: Path) -> None:
-    """Сценарий «Четыре версии рядом»: на каждом ключе тест-эпохи ровно четыре
-    строки с разными model_version."""
+def test_run_colocates_five_versions(pattern_db: Path, artifacts_root: Path) -> None:
+    """Сценарий «Пять версий рядом»: на каждом ключе тест-эпохи ровно пять
+    строк с разными model_version (наивы, бустинг, MLP, LSTM)."""
     _run(pattern_db, artifacts_root)
 
     conn = connect(str(pattern_db))
@@ -536,13 +536,39 @@ def test_run_colocates_four_versions(pattern_db: Path, artifacts_root: Path) -> 
         ).fetchone()[0]
         complete_keys = conn.execute(
             "SELECT COUNT(*) FROM (SELECT 1 FROM forecasts GROUP BY ts, zone_id, horizon_min"
-            " HAVING COUNT(DISTINCT model_version) = 4)"
+            " HAVING COUNT(DISTINCT model_version) = 5)"
         ).fetchone()[0]
     finally:
         conn.close()
     assert keys > 0
     assert complete_keys == keys
-    assert total == 4 * keys
+    assert total == 5 * keys
+
+
+def test_run_gbdt_only_needs_no_artifacts(pattern_db: Path, tmp_path: Path) -> None:
+    """Прогон ``models="gbdt"`` не требует каталогов артефактов: бустинг учится
+    на train-роли эпохи и пишет строки ``gbdt-v1`` на те же test-пары; границы
+    ролей и окно — из живого ``ml`` конфига (снимков у бустинга нет)."""
+    cfg = AppConfig(ml=_ml_cfg())
+    conn = connect(str(pattern_db))
+    source = SqliteRowSource(pattern_db)
+    try:
+        versions = run_inference(
+            source,
+            conn,
+            cfg=cfg,
+            models="gbdt",
+            artifacts_root=tmp_path / "absent-artifacts",
+        )
+        rows = list_forecasts(conn, model_version=GBDT_VERSION)
+    finally:
+        conn.close()
+
+    assert [version.model_version for version in versions] == [GBDT_VERSION]
+    assert versions[0].rows == 2 * len(_test_keys(pattern_db))
+    assert len(rows) == 2 * len(_test_keys(pattern_db))
+    assert all(0.0 <= row["deficit_prob"] <= 1.0 for row in rows)
+    assert all(row["pred_requests"] >= 0.0 for row in rows)
 
 
 def test_run_picks_latest_artifact(pattern_db: Path, tmp_path: Path) -> None:
@@ -769,7 +795,8 @@ def cli_env(tmp_path: Path, monkeypatch, pattern_db: Path) -> Path:
 
 def test_cli_infer_smoke(cli_env: Path, pattern_db: Path, capsys) -> None:
     """Smoke: train создаёт артефакты за сегодня, infer — exit 0, строки всех
-    четырёх версий в БД, json-сводная и печатная таблица на месте."""
+    пяти версий (наивы, бустинг, MLP, LSTM) в БД, json-сводная и печатная
+    таблица на месте."""
     assert main(["train", "--config", str(cli_env)]) == 0
 
     rc = main(["infer", "--config", str(cli_env)])
@@ -781,6 +808,7 @@ def test_cli_infer_smoke(cli_env: Path, pattern_db: Path, capsys) -> None:
     assert [name for name, _ in walk_lines] == [
         "naive-persist-v1",
         "naive-season-v1",
+        GBDT_VERSION,
         f"mlp-v1-{today}",
         f"lstm-v1-{today}",
     ]
@@ -791,13 +819,14 @@ def test_cli_infer_smoke(cli_env: Path, pattern_db: Path, capsys) -> None:
     summary_path = Path(summary_line.group(1))
     assert summary_path.is_file()
     payload = json.loads(summary_path.read_text(encoding="utf-8"))
-    assert len(payload["summaries"]) == 4
+    assert len(payload["summaries"]) == 5
     assert len(captured.out.strip().splitlines()[-1].split()) == 8  # таблица: имя + 7 колонок
 
     rows = _stored_rows_as_dicts(pattern_db)
     assert {row["model_version"] for row in rows} == {
         "naive-persist-v1",
         "naive-season-v1",
+        GBDT_VERSION,
         f"mlp-v1-{today}",
         f"lstm-v1-{today}",
     }
