@@ -814,7 +814,7 @@ def test_policy_hybrid_partial_and_reference() -> None:
         "lstm": 0.5,
     }
     final = load_config(REFERENCE_CONFIG.parent / "config.final.yaml")
-    assert final.policy.hybrid.threshold == {"mlp": 0.5, "lstm": 0.5}
+    assert final.policy.hybrid.threshold == {"mlp": 0.5, "lstm": 0.488}
 
 
 @pytest.mark.parametrize(
@@ -925,8 +925,8 @@ def test_reference_and_final_configs_load_without_action_sections() -> None:
     assert final.ml.planning.horizons_min == [60, 120]
     assert final.ml.planning.window_min == 30
     assert final.ml.planning.artifacts_root == "artifacts/final/planning"
-    assert final.policy.shift == {"mlp": -0.151, "lstm": -0.093}
-    assert final.policy.signal.threshold == {"mlp": 0.756, "lstm": 0.829}
+    assert final.policy.shift == {"mlp": 0.272, "lstm": 0.296}
+    assert final.policy.signal.threshold == {"mlp": 0.613, "lstm": 0.696}
     assert final.policy.channel == "both"
     assert final.policy.live_calibration.window_days == 7
     assert final.policy.live_calibration.target == "reactive"
