@@ -32,9 +32,9 @@ sim:
 	.venv/bin/python -m simulator --days 30 --seed 42
 
 # Сервер воспроизведения (change replay-server): флаги/дефолты — из секции app
-# конфига. CONFIG — тот же параметр, что у `world`: финальный мир запускается
-# как `make serve CONFIG=config.final.yaml` (change world-final-config).
-serve: CONFIG ?= config.yaml
+# конфига. CONFIG — тот же параметр, что у `world`: по умолчанию финальный мир
+# (config.final.yaml); эталонный мир — `make serve CONFIG=config.yaml`.
+serve: CONFIG ?= config.final.yaml
 serve:
 	.venv/bin/python -m app --config $(CONFIG)
 
@@ -57,10 +57,12 @@ epoch:
 		--db $$(.venv/bin/python -c "from common.config import load_config; print(load_config('$(CONFIG)').ml.db)")
 
 # Сборка мира целиком по одному конфигу (спека build-tooling):
-# эпоха → M3 → планирование → живая калибровка → сетка A–D → plan-eval.
+# эпоха → M3 → планирование → walk-forward → живая калибровка → сетка A–G → plan-eval.
 # Каждый шаг получает `--config $(CONFIG)`, остановка на первой ошибке —
 # штатное поведение make. Дефолт — финальный мир.
 # Генерация веток — последовательная, не параллельная (design: опыт e16, swap на 8 ГБ).
+# `ml infer` пишет forecasts и сводку в БД/корень артефактов конфига — без него
+# вкладка «Лаборатория» осталась бы пустой (ревью).
 world: CONFIG ?= config.final.yaml
 world:
 	$(MAKE) epoch CONFIG=$(CONFIG)
@@ -68,6 +70,7 @@ world:
 	.venv/bin/python -m ml train --config $(CONFIG) --arch lstm
 	.venv/bin/python -m ml plan-train --config $(CONFIG) --model mlp
 	.venv/bin/python -m ml plan-train --config $(CONFIG) --model lstm
+	.venv/bin/python -m ml infer --config $(CONFIG)
 	.venv/bin/python -m simulator.policy_calibration --config $(CONFIG) --live
 	.venv/bin/python -m simulator.branches --config $(CONFIG) --all \
 		--days $$(.venv/bin/python -c \
