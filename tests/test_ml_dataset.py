@@ -588,20 +588,45 @@ def _collect(days_db: Path) -> dict[str, object]:
 
 
 def test_collect_examples_splits(days_db: Path) -> None:
-    """Роли не пересекаются; крайние примеры отсечены историей/таргетами."""
+    """Роли не пересекаются; крайние примеры отсечены историей, таргетами и
+    пуржем границы ролей."""
     splits = _collect(days_db)
     train, val, test = splits["train"], splits["val"], splits["test"]
     assert train.windows.shape[1:] == (12, 17)  # окно 1 ч = 12 шагов
-    # train: день 1 без первых 11 бакетов (история); val: полный день 2;
-    # test: день 3 без последних 6 бакетов (нет таргета ts+30).
-    assert train.windows.shape[0] == 277
-    assert val.windows.shape[0] == 288
+    # train: день 1 без первых 11 бакетов (история) и без последних 6 (пурж:
+    # таргет ts+30 лёг бы в val); val: день 2 без тех же 6 хвостовых бакетов
+    # (пурж в test); test: день 3 без последних 6 бакетов (нет таргета ts+30).
+    assert train.windows.shape[0] == 271
+    assert val.windows.shape[0] == 282
     assert test.windows.shape[0] == 282
     assert train.keys[0] == (Z0, add_minutes(SIM_START, 55))
+    assert train.keys[-1] == (Z0, add_minutes(SIM_START, 23 * 60 + 25))
     assert test.keys[-1] == (Z0, SIM_START + timedelta(days=2, hours=23, minutes=25))
     # Метки дефицита — 0/1.
     assert set(np.unique(train.deficit)) <= {0.0, 1.0}
-    assert train.requests.shape == (277, 2)
+    assert train.requests.shape == (271, 2)
+
+
+def test_collect_examples_purges_role_boundary(days_db: Path) -> None:
+    """Пурж границы ролей: у каждого примера последний таргетный бакет
+    (ts + 30 мин) лежит в той же роли, что и ts — ни один пример не смотрит
+    метками в следующую роль (ревью)."""
+    from ml.dataset import day_role
+
+    splits = _collect(days_db)
+    bounds = {"train": (2, 1, 1), "val": (2, 1, 1), "test": (2, 1, 1)}
+    for role, (train_days, val_days, test_days) in bounds.items():
+        for _zone_id, ts in splits[role].keys:
+            assert (
+                day_role(
+                    add_minutes(ts, 30),
+                    SIM_START,
+                    train_days=train_days,
+                    val_days=val_days,
+                    test_days=test_days,
+                )
+                == role
+            )
 
 
 def test_collect_examples_label_rule_only_changes_deficit(days_db: Path) -> None:

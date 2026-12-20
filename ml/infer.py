@@ -1,5 +1,6 @@
 """Walk-forward инференс вехи M3 (change ``m3-inference``): прогнозы сетей из
-артефактов и наивов по тест-эпохе → строки контракта ``forecasts``.
+артефактов, наивов и бустинг-бейзлайна по тест-эпохе → строки контракта
+``forecasts``.
 
 Сбор примеров — тот же :func:`ml.dataset.collect_examples` (решение 1 design.md):
 одна семантика границ «есть окно и оба целевых бакета» и одни анти-лик гарантии,
@@ -10,17 +11,23 @@
 ``ml_cfg`` в ``weights.pt`` (не из живого конфига, который мог дрейфнуть,
 решение 2 design.md), веса — ``state_dict``, нормализация — scaler'ы каталога;
 прогноз — батчи без градиентов в ``eval``-режиме, регрессии денормализуются
-scaler'ами таргетов (по образцу ``val_mae_requests``), вероятность дефицита —
-после сигмоиды, как есть. Наивы считаются по тем же ключам test-роли
-(решение 7 design.md) — честное сравнение версий с первого дня тест-эпохи.
+scaler'ами таргетов (по образцу ``val_mae_requests``), вероятность вреда —
+после сигмоиды и Platt-калибровки из артефакта (:mod:`ml.calibration`; у старых
+артефактов без неё — сырая сигмоида). Наивы считаются по тем же ключам
+test-роли (решение 7 design.md) — честное сравнение версий с первого дня
+тест-эпохи.
+
+Бустинг-бейзлайн (``gbdt-v1``, :mod:`ml.gbdt`) — сильное табличное сравнение
+ревью: те же окна и горизонты, обучение на train-роли эпохи при каждом прогоне
+(артефактов не требует, детерминирован по ``ml.seed``).
 
 Прогон версий (:func:`run_inference`) — guard'ы до всякой записи (решение 6
 design.md), миграция PK (:func:`storage.schema.ensure_forecasts_schema`),
 затем для каждой версии delete + insert (:func:`storage.repo.delete_forecasts`)
 — повтор идемпотентен: сеть детерминирована на фиксированных весах, наивы —
-чистые функции, порядок строк фиксирован ключами test-роли. Сводная
-(:func:`summarize_run`) считается по строкам из БД (решение 5 design.md) —
-чтение заодно валидирует записанное.
+чистые функции, бустинг детерминирован seed'ом, порядок строк фиксирован
+ключами test-роли. Сводная (:func:`summarize_run`) считается по строкам из БД
+(решение 5 design.md) — чтение заодно валидирует записанное.
 """
 
 import json
@@ -36,7 +43,9 @@ import torch
 
 from common.config import AppConfig, MlCfg
 from ml.baselines import NAIVE_PERSIST_V1, NAIVE_SEASON_V1, naive_persist, naive_season
+from ml.calibration import apply_platt, calibration_from_payload
 from ml.dataset import (
+    N_FEATURES,
     RET_HORIZONS_MIN,
     DatasetScalers,
     DayRole,
@@ -46,8 +55,9 @@ from ml.dataset import (
     collect_examples,
     world_start,
 )
+from ml.gbdt import GBDT_VERSION, ForecastBoostModel, fit_forecast_boost, walk_forward_boost
 from ml.metrics import build_summary, render_table
-from ml.model import Arch, MultiTaskNet, build_model
+from ml.model import AGG_STEP_MIN, Arch, MultiTaskNet, build_model
 from ml.train import ARTIFACTS_ROOT, SCALERS_FILE, WEIGHTS_FILE
 from storage.repo import delete_forecasts, insert_forecasts, list_forecasts
 from storage.schema import ensure_forecasts_schema
@@ -55,12 +65,13 @@ from storage.schema import ensure_forecasts_schema
 INFER_BATCH_SIZE = 4096
 """Батч инференса walk-forward (без градиентов — крупнее обучающего, как в свипе)."""
 
-MODELS_CHOICES = ("all", "naive", "mlp", "lstm")
-"""Наборы семейств CLI: ``all`` — наивы и обе сети; остальные — одно семейство."""
+MODELS_CHOICES = ("all", "naive", "gbdt", "mlp", "lstm")
+"""Наборы семейств CLI: ``all`` — наивы, бустинг и обе сети; остальные — одно семейство."""
 
 _FAMILY_SETS: dict[str, tuple[str, ...]] = {
-    "all": ("naive", "mlp", "lstm"),
+    "all": ("naive", "gbdt", "mlp", "lstm"),
     "naive": ("naive",),
+    "gbdt": ("gbdt",),
     "mlp": ("mlp",),
     "lstm": ("lstm",),
 }
@@ -68,13 +79,16 @@ _FAMILY_SETS: dict[str, tuple[str, ...]] = {
 
 class ModelArtifact(NamedTuple):
     """Восстановленный артефакт версии модели: сеть в ``eval``-режиме, scaler'ы
-    каталога и снимок ``ml_cfg`` обучения (источник границ ролей и окна)."""
+    каталога, снимок ``ml_cfg`` обучения (источник границ ролей и окна) и
+    Platt-поправки головы вреда ``(slope, intercept)`` формы ``(2,)`` или
+    ``None`` у старых артефактов без калибровки (тождественное преобразование)."""
 
     model_version: str
     arch: Arch
     ml_cfg: MlCfg
     model: MultiTaskNet
     scalers: DatasetScalers
+    calibration: tuple[np.ndarray, np.ndarray] | None = None
 
 
 class InferredVersion(NamedTuple):
@@ -92,7 +106,8 @@ def load_model_artifact(model_dir: str | Path, *, n_zones: int) -> ModelArtifact
     ``state_dict``, нормализация — :class:`ml.dataset.DatasetScalers` каталога;
     ``model_version`` — имя каталога. ``n_zones`` (ёмкость эмбеддинга зоны) —
     параметр окружения, а не обучения, поэтому берётся вызывающим из
-    ``config.yaml`` города (``max(zone.id) + 1``).
+    ``config.yaml`` города (``max(zone.id) + 1``). ``calibration`` — Platt-
+    поправки из ``weights.pt``; ключа нет (старый артефакт) — ``None``.
     """
 
     model_dir = Path(model_dir)
@@ -109,6 +124,7 @@ def load_model_artifact(model_dir: str | Path, *, n_zones: int) -> ModelArtifact
         ml_cfg=ml_cfg,
         model=model,
         scalers=DatasetScalers.load(model_dir / SCALERS_FILE),
+        calibration=calibration_from_payload(blob.get("calibration"), len(RET_HORIZONS_MIN)),
     )
 
 
@@ -166,13 +182,30 @@ def predict_windows(
     design решение 1: walk-forward и контур политики потребляют одну нормализацию
     и один forward). ``windows`` — сырые окна (n, steps, 17), нормализуются
     scaler'ами артефакта; прогноз — батчи без градиентов в ``eval``-режиме сети.
-    Возвращает (нормализованный ``pred_requests``, нормализованный
-    ``pred_free_drivers``, ``deficit_prob`` после сигмоиды) формами
-    (n, 2); денормализация регрессий — забота вызывающего (walk-forward делает
-    это scaler'ами таргетов артефакта)."""
+    Окно проверяется против снимка артефакта: число шагов обязано совпадать с
+    ``window_hours`` обучения (LSTM сам по себе к длине окна безразличен, и без
+    явной проверки окно другого размера прошло бы молча — ревью). Возвращает
+    (нормализованный ``pred_requests``, нормализованный ``pred_free_drivers``,
+    ``deficit_prob`` после сигмоиды и Platt-калибровки артефакта, если она
+    есть) формами (n, 2); денормализация регрессий — забота вызывающего
+    (walk-forward делает это scaler'ами таргетов артефакта)."""
 
+    windows = np.asarray(windows)
+    expected_steps = int(artifact.ml_cfg.window_hours * 60 // AGG_STEP_MIN)
+    if windows.ndim != 3 or windows.shape[2] != N_FEATURES:
+        raise ValueError(
+            f"окна обязаны иметь форму (n, steps, {N_FEATURES}), получено {windows.shape}"
+        )
+    if windows.shape[1] != expected_steps:
+        raise ValueError(
+            f"окно обязано иметь {expected_steps} шагов (window_hours="
+            f"{artifact.ml_cfg.window_hours} из снимка {artifact.model_version}),"
+            f" получено {windows.shape[1]}"
+        )
     n = windows.shape[0]
     zone_arr = np.asarray(zones, dtype=np.int64)
+    if zone_arr.shape != (n,):
+        raise ValueError(f"зоны обязаны иметь форму ({n},), получено {zone_arr.shape}")
     norm_requests: list[np.ndarray] = []
     norm_free: list[np.ndarray] = []
     probs: list[np.ndarray] = []
@@ -186,7 +219,11 @@ def predict_windows(
             output = artifact.model(windows_t, zones_t)
             norm_requests.append(output.pred_requests.numpy())
             norm_free.append(output.pred_free_drivers.numpy())
-            probs.append(output.deficit_prob.numpy())
+            if artifact.calibration is None:
+                probs.append(output.deficit_prob.numpy())
+            else:
+                slope, intercept = artifact.calibration
+                probs.append(apply_platt(output.deficit_logits.numpy(), slope, intercept))
     if not probs:
         empty = np.empty((0, len(RET_HORIZONS_MIN)))
         return empty, empty.copy(), empty.copy()
@@ -201,7 +238,7 @@ def _network_rows(artifact: ModelArtifact, examples: Examples) -> list[dict]:
     """Строки ``forecasts`` сети на готовых примерах (задача 2.2): общий путь
     инференса :func:`predict_windows` → ``inverse_transform`` регрессий (по
     образцу ``val_mae_requests``) → по две строки (горизонты 15/30) на пару,
-    ``deficit_prob`` как есть (сигмоида)."""
+    ``deficit_prob`` — откалиброванная вероятность вреда."""
 
     n = examples.windows.shape[0]
     if n == 0:
@@ -278,18 +315,21 @@ def run_inference(
     """Прогон версий по тест-эпохе (задачи 3.1/3.3): набор семейств → список
     записанных версий с числом строк.
 
-    Guard'ы до всякой записи: каталоги артефактов всех запрошенных семейств
-    сразу, снимки сетей согласованы (иначе наборы пар разошлись бы и сравнение
-    версий стало бы нечестным). Примеры собираются один раз на прогон и
-    используются всеми версиями; затем ``ensure_forecasts_schema`` и для
-    каждой версии delete + insert — повтор идемпотентен, чужие версии не
-    трогаются. Наив-прогон без сетей берёт границы ролей из живого ``ml:``
-    конфига (снимков у наивов нет).
+    Guard'ы до всякой записи: каталоги артефактов всех запрошенных сетевых
+    семейств сразу, снимки сетей согласованы (иначе наборы пар разошлись бы и
+    сравнение версий стало бы нечестным). Примеры собираются один раз на прогон
+    и используются всеми версиями; бустинг-бейзлайн (``gbdt``) обучается здесь
+    же на train-роли той же эпохи (артефактов не требует, детерминирован
+    ``ml.seed``); затем ``ensure_forecasts_schema`` и для каждой версии
+    delete + insert — повтор идемпотентен, чужие версии не трогаются.
+    Наив-прогон без сетей берёт границы ролей из живого ``ml:`` конфига
+    (снимков у наивов нет).
 
-    Правило метки оценки — живой ``cfg.ml.deficit_label``: все версии (сети и
-    наивы) стоят на одной метке. Расхождение со снимком артефакта не ошибка
-    (сравнить старую ``legacy``-сеть на ``harm``-факте осмысленно), но CLI
-    печатает предупреждение с версией и обоими правилами в stderr и продолжает.
+    Правило метки оценки — живой ``cfg.ml.deficit_label``: все версии (сети,
+    бустинг и наивы) стоят на одной метке; бустинг и обучается на ней же.
+    Расхождение со снимком артефакта сети не ошибка (сравнить старую
+    ``legacy``-сеть на ``harm``-факте осмысленно), но CLI печатает
+    предупреждение с версией и обоими правилами в stderr и продолжает.
     ``artifacts_root=None`` — корень ``ml.artifacts_root`` конфига (дефолт
     ``artifacts`` сохраняет прежние пути).
     """
@@ -308,7 +348,7 @@ def run_inference(
     dirs: dict[str, Path] = {}
     missing: list[str] = []
     for family in families:
-        if family == "naive":
+        if family in ("naive", "gbdt"):
             continue
         try:
             dirs[family] = latest_artifact_dir(root, family)
@@ -353,11 +393,24 @@ def run_inference(
 
     examples = collect_role_examples(source, collection_cfg, zones=zones, start=start)
 
+    gbdt_model: ForecastBoostModel | None = None
+    if "gbdt" in families:
+        # Бустинг учится на train-роли той же эпохи и на той же метке, что и
+        # оценка (живой конфиг); границы ролей/окно — из общего снимка прогона.
+        train_cfg = collection_cfg.model_copy(update={"deficit_label": label_rule})
+        train_examples = collect_role_examples(
+            source, train_cfg, zones=zones, start=start, role="train"
+        )
+        gbdt_model = fit_forecast_boost(train_examples, n_zones=n_zones, seed=collection_cfg.seed)
+
     ensure_forecasts_schema(conn)
     written: list[InferredVersion] = []
     for family in families:
         if family == "naive":
             versions = walk_forward_naives(source, examples, label_rule=label_rule).items()
+        elif family == "gbdt":
+            assert gbdt_model is not None
+            versions = [(GBDT_VERSION, walk_forward_boost(gbdt_model, examples))]
         else:
             artifact = network[family]
             versions = [(artifact.model_version, _network_rows(artifact, examples))]

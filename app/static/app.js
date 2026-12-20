@@ -672,6 +672,7 @@
     select.innerHTML = '';
     const groups = [
       ['Наивы', lab.models.filter((m) => m.kind === 'naive')],
+      ['Бустинг', lab.models.filter((m) => m.kind === 'boost')],
       ['Нейросети', lab.models.filter((m) => m.kind === 'nn')],
     ];
     for (const [label, models] of groups) {
@@ -756,7 +757,9 @@
     const meta = labEls['model-meta'];
     meta.innerHTML = '';
     if (!model) return;
-    meta.appendChild(labChip(model.kind === 'nn' ? 'нейросеть' : 'наив'));
+    meta.appendChild(
+      labChip(model.kind === 'nn' ? 'нейросеть' : model.kind === 'boost' ? 'бустинг' : 'наив')
+    );
     if (model.kind !== 'nn') {
       meta.appendChild(labChip('без артефактов — кривой loss нет'));
       window.LabCharts.drawTimeSeries(labEls['loss-chart'], { series: [] });

@@ -345,6 +345,31 @@ def test_models_fusion_naives_and_networks(lab):
         assert "train" in entry["loss"][0] and "val" in entry["loss"][0]
 
 
+def test_models_gbdt_marked_as_boost(tmp_path):
+    """Бустинг ``gbdt-v1`` в ``forecasts`` получает ``kind="boost"``, а не «наив» (ревью)."""
+
+    db_path = tmp_path / "epoch.db"
+    conn = sqlite3.connect(db_path)
+    init_db(conn)
+    insert_zone_metrics(conn, _metrics_rows())
+    rows = _forecast_rows()
+    rows += [
+        {**row, "model_version": "gbdt-v1"}
+        for row in rows
+        if row["model_version"] == "naive-persist-v1"
+    ]
+    insert_forecasts(conn, rows)
+    conn.close()
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    with TestClient(make_lab_app(db_path, artifacts)) as client:
+        models = client.get("/api/ml/models").json()["models"]
+    by_version = {model["model_version"]: model for model in models}
+    assert by_version["gbdt-v1"]["kind"] == "boost"
+    assert by_version["naive-persist-v1"]["kind"] == "naive"
+    assert "loss" not in by_version["gbdt-v1"] and "arch" not in by_version["gbdt-v1"]
+
+
 def test_models_empty_data(lab_empty):
     """Пустая БД и пустой каталог артефактов — 200 с пустым списком (2.1)."""
 
@@ -485,6 +510,16 @@ def test_forecasts_invalid_horizon(lab):
     response = lab[0].get("/api/ml/forecasts", params={"horizon": 20})
     assert response.status_code == 422
     assert "15 и 30" in response.json()["detail"]
+
+
+def test_forecasts_invalid_date_422(lab):
+    """Кривые from/to — 422 с понятным сообщением, а не 500 (ревью)."""
+
+    client, _ = lab
+    for params in ({"from": "вчера"}, {"to": "2026-13-40 99:99:99"}):
+        response = client.get("/api/ml/forecasts", params=params)
+        assert response.status_code == 422
+        assert "ожидается время" in response.json()["detail"]
 
 
 def test_errors_hand_case_and_by_hour(lab):

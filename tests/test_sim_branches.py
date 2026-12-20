@@ -312,7 +312,17 @@ def test_branch_cli_smoke(tmp_path):
 
     db = tmp_path / "a-base.db"
     result = _run_branch_cli(
-        ["--branch", "a-base", "--days", "1", "--seed", str(SEED), "--db", str(db)]
+        [
+            "--branch",
+            "a-base",
+            "--days",
+            "1",
+            "--seed",
+            str(SEED),
+            "--db",
+            str(db),
+            "--no-shadow",
+        ]
     )
     assert result.returncode == 0, result.stderr
 
@@ -331,7 +341,17 @@ def test_branch_cli_guard_rejects_nonempty_trips(tmp_path):
     """Повторный запуск в непустую БД: exit 2, guard-сообщение, новых строк нет (4.2)."""
 
     db = tmp_path / "a-base.db"
-    args = ["--branch", "a-base", "--days", "1", "--seed", str(SEED), "--db", str(db)]
+    args = [
+        "--branch",
+        "a-base",
+        "--days",
+        "1",
+        "--seed",
+        str(SEED),
+        "--db",
+        str(db),
+        "--no-shadow",
+    ]
     first = _run_branch_cli(args)
     assert first.returncode == 0, first.stderr
     trips_before, _metrics, _stamps = _table_counts(db)
@@ -340,6 +360,16 @@ def test_branch_cli_guard_rejects_nonempty_trips(tmp_path):
     assert second.returncode == 2
     assert "генерация требует пустой таблицы trips" in second.stderr
     assert _table_counts(db)[0] == trips_before  # прогон не выполнялся
+
+
+def test_branch_cli_no_shadow_conflicts_with_all(tmp_path):
+    """``--no-shadow`` с ``--all`` отклоняется argparse до старта (ревью):
+    сетке миров тень-прогнозы нужны, а тихий пропуск исказил бы контракт."""
+
+    result = _run_branch_cli(["--all", "--no-shadow", "--worlds-dir", str(tmp_path / "worlds")])
+    assert result.returncode != 0
+    assert "--no-shadow" in result.stderr
+    assert not (tmp_path / "worlds").exists()
 
 
 def test_branch_cli_unknown_branch(tmp_path):

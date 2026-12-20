@@ -20,6 +20,11 @@
 ``policy.signal.horizon_min`` с порогом ``policy.hybrid.threshold``; их
 артефакт планирования обязателен до прогона.
 
+CLI ``--branch <имя>`` с флагом ``--no-shadow`` (ревью) отключает тень и
+позволяет генерировать ветку без артефактов M3 (``--all`` с ним несовместим:
+сетке тень нужна). ``generate_worlds`` проверяет артефакты M3 и планирования
+до первой ветки — без них ``FileNotFoundError`` и ни одна БД не создаётся.
+
 Канал политики (change ``policy-driver-signal``, спека simulator-branches):
 фабрика ветки возвращает пару «контур цены | None» и «контур сигнала | None»
 по ``policy.channel``. ``price`` — цена по M3 (как раньше), сигнал равен
@@ -55,6 +60,8 @@ from pathlib import Path
 from common.config import AppConfig, load_config
 from common.timeutil import add_minutes
 from ml.dataset import world_start
+from ml.infer import latest_artifact_dir
+from ml.planning import latest_planning_artifact_dir
 from ml.train import ARTIFACTS_ROOT
 from simulator.engine import Engine, Summary, TripWriter
 from simulator.live import MinuteRecord
@@ -460,67 +467,70 @@ def generate_branch(
     if db_dir:
         os.makedirs(db_dir, exist_ok=True)
     conn = connect(str(db))
-    init_db(conn)
-    existing = conn.execute("SELECT COUNT(*) FROM trips").fetchone()[0]
-    if existing > 0:
-        print(GUARD_MESSAGE, file=sys.stderr)
-        return None
+    try:
+        init_db(conn)
+        existing = conn.execute("SELECT COUNT(*) FROM trips").fetchone()[0]
+        if existing > 0:
+            print(GUARD_MESSAGE, file=sys.stderr)
+            return None
 
-    # Контуры строятся до прогона: NetworkPredictor/PlanningPredictor поднимают
-    # FileNotFoundError, если каталогов артефактов нет (guard). Явный price_fn
-    # отменяет только контур цены; контур сигнала канала нужен и при нём.
-    # Границу активации generate_branch не передаёт — прежнее окно train_days+1.
-    policy, price_contour, signal_contour = _contours_for_branch(spec, cfg, price_fn=price_fn)
+        # Контуры строятся до прогона: NetworkPredictor/PlanningPredictor поднимают
+        # FileNotFoundError, если каталогов артефактов нет (guard). Явный price_fn
+        # отменяет только контур цены; контур сигнала канала нужен и при нём.
+        # Границу активации generate_branch не передаёт — прежнее окно train_days+1.
+        policy, price_contour, signal_contour = _contours_for_branch(spec, cfg, price_fn=price_fn)
 
-    shadow_caster: ShadowForecaster | None = None
-    if shadow:
-        # Guard обоих семейств — у любой ветки реестра, до старта прогона;
-        # flush на закрытый бакет — буфер строк тени в forecasts БД ветки.
-        shadow_caster = ShadowForecaster(
-            cfg, artifacts_root=_artifacts_root(cfg), flush=partial(insert_forecasts, conn)
+        shadow_caster: ShadowForecaster | None = None
+        if shadow:
+            # Guard обоих семейств — у любой ветки реестра, до старта прогона;
+            # flush на закрытый бакет — буфер строк тени в forecasts БД ветки.
+            shadow_caster = ShadowForecaster(
+                cfg, artifacts_root=_artifacts_root(cfg), flush=partial(insert_forecasts, conn)
+            )
+        cost = _TestWindowCostObserver(cfg) if cfg.drivers.callout.enabled else None
+        summary = _run_engine_with_contours(
+            cfg,
+            seed=seed,
+            days=days,
+            writer=SqliteTripWriter(conn),
+            policy=policy,
+            price_contour=price_contour,
+            signal_contour=signal_contour,
+            shadow_caster=shadow_caster,
+            cost=cost,
+            progress=print_progress,
         )
-    cost = _TestWindowCostObserver(cfg) if cfg.drivers.callout.enabled else None
-    summary = _run_engine_with_contours(
-        cfg,
-        seed=seed,
-        days=days,
-        writer=SqliteTripWriter(conn),
-        policy=policy,
-        price_contour=price_contour,
-        signal_contour=signal_contour,
-        shadow_caster=shadow_caster,
-        cost=cost,
-        progress=print_progress,
-    )
-    print_summary(
-        summary,
-        str(db),
-        cancel_enabled=cfg.drivers.dispatch.cancel_prob_per_min > 0.0,
-    )
-    if price_contour is not None:
-        print(
-            f"branch: name={name} policy_fire_rate={price_contour.fire_rate:.3f}"
-            f" fired={price_contour.fire_count}/{price_contour.fire_slots}"
+        print_summary(
+            summary,
+            str(db),
+            cancel_enabled=cfg.drivers.dispatch.cancel_prob_per_min > 0.0,
         )
-    if signal_contour is not None:
-        print(
-            f"branch: name={name} signal_fire_rate={signal_contour.fire_rate:.3f}"
-            f" fired={signal_contour.fire_count}/{signal_contour.fire_slots}"
+        if price_contour is not None:
+            print(
+                f"branch: name={name} policy_fire_rate={price_contour.fire_rate:.3f}"
+                f" fired={price_contour.fire_count}/{price_contour.fire_slots}"
+            )
+        if signal_contour is not None:
+            print(
+                f"branch: name={name} signal_fire_rate={signal_contour.fire_rate:.3f}"
+                f" fired={signal_contour.fire_count}/{signal_contour.fire_slots}"
+            )
+        _write_meta(
+            db,
+            {
+                "branch": name,
+                "channel": spec.channel_override or cfg.policy.channel,
+                "seed": cfg.seed if seed is None else seed,
+                "days": days,
+                "price_fire_rate": None if price_contour is None else price_contour.fire_rate,
+                "signal_fire_rate": None if signal_contour is None else signal_contour.fire_rate,
+                "callouts_test": 0 if cost is None else cost.callouts,
+                "callout_minutes_test": 0 if cost is None else cost.minutes,
+            },
         )
-    _write_meta(
-        db,
-        {
-            "branch": name,
-            "channel": spec.channel_override or cfg.policy.channel,
-            "seed": cfg.seed if seed is None else seed,
-            "days": days,
-            "price_fire_rate": None if price_contour is None else price_contour.fire_rate,
-            "signal_fire_rate": None if signal_contour is None else signal_contour.fire_rate,
-            "callouts_test": 0 if cost is None else cost.callouts,
-            "callout_minutes_test": 0 if cost is None else cost.minutes,
-        },
-    )
-    return summary
+        return summary
+    finally:
+        conn.close()
 
 
 def run_branch_live(
@@ -555,6 +565,25 @@ def run_branch_live(
     }
 
 
+def _guard_worlds_artifacts(cfg: AppConfig) -> None:
+    """Проверить наличие артефактов сетки до первой ветки (ревью).
+
+    Тень (``shadow=True`` у любой ветки реестра) требует артефакты M3 обоих
+    семейств, гибридные ветки F/G — артефакты планирования обоих семейств.
+    Раньше отсутствие планирования всплывало только на 5-й ветке после записи
+    первых четырёх БД (полусетка + exit 2, повторный запуск упирался в guard
+    «непустой trips»); теперь — ``FileNotFoundError`` до старта, ни одна БД не
+    создаётся.
+    """
+
+    root = _artifacts_root(cfg)
+    for family in ("mlp", "lstm"):
+        latest_artifact_dir(root, family)
+    planning_root = _planning_artifacts_root(cfg)
+    for family in ("mlp", "lstm"):
+        latest_planning_artifact_dir(planning_root, family)
+
+
 def generate_worlds(
     cfg: AppConfig,
     *,
@@ -570,10 +599,11 @@ def generate_worlds(
     целевых БД до первой ветки (fail fast: полусетка после минут прогона хуже
     отказа до старта): непустая ``trips`` хотя бы в одной — ``GUARD_MESSAGE``
     со списком веток в stderr, возврат ``None``, ни одна БД не трогается
-    (CLI — exit 2). После каждой ветки — сводка формата CLI ветки и её
-    wall-время, после контурных — диагностика ``policy_fire_rate`` (внутри
-    :func:`generate_branch`); в конце — итог сетки. Отсутствие каталогов
-    артефактов тени — ``FileNotFoundError`` до первой ветки.
+    (CLI — exit 2). Guard артефактов (M3 и планирования) — тоже до первой
+    ветки: ``FileNotFoundError``, ни одна БД не создаётся. После каждой ветки —
+    сводка формата CLI ветки и её wall-время, после контурных — диагностика
+    ``policy_fire_rate`` (внутри :func:`generate_branch`); в конце — итог
+    сетки.
     """
 
     root = Path(worlds_dir) if worlds_dir is not None else Path(cfg.policy.worlds_dir)
@@ -592,6 +622,7 @@ def generate_worlds(
     if busy:
         print(f"{GUARD_MESSAGE} занятые ветки: {', '.join(busy)}", file=sys.stderr)
         return None
+    _guard_worlds_artifacts(cfg)
 
     started = time.perf_counter()
     summaries: dict[str, Summary] = {}
@@ -636,11 +667,21 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         default=None,
         help="каталог миров для --all (по умолчанию policy.worlds_dir из конфига)",
     )
+    parser.add_argument(
+        "--no-shadow",
+        action="store_true",
+        help=(
+            "с ветвью --branch не считать тень-прогнозы (не требуются артефакты M3);"
+            " для --all недоступно — сетке тень нужна"
+        ),
+    )
     args = parser.parse_args(argv)
     if bool(args.branch) == bool(args.all):
         parser.error("укажите ровно одну операцию: --branch <имя> или --all")
     if args.all and args.db is not None:
         parser.error("--db несовместим с --all: пути БД определяет реестр миров")
+    if args.all and args.no_shadow:
+        parser.error("--no-shadow несовместим с --all: сетка миров строится с тенью")
     return args
 
 
@@ -669,7 +710,14 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
         db_path = str(WORLDS_DIR / f"{args.branch}.db") if args.db is None else args.db
-        summary = generate_branch(args.branch, cfg, seed=args.seed, days=args.days, db_path=db_path)
+        summary = generate_branch(
+            args.branch,
+            cfg,
+            seed=args.seed,
+            days=args.days,
+            db_path=db_path,
+            shadow=not args.no_shadow,
+        )
         return 0 if summary is not None else 2  # None — guard непустой trips
     except FileNotFoundError as exc:  # нет артефактов модели/тени — guard до прогона
         print(f"нет артефактов модели: {exc}", file=sys.stderr)

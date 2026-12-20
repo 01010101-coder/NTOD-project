@@ -337,6 +337,12 @@ def test_save_artifacts_and_roundtrip(pattern_db: Path, tmp_path: Path) -> None:
     assert metrics["best_val"]["total"] == min(entry["val"]["total"] for entry in history)
     assert metrics["ml_cfg"] == blob["ml_cfg"]
     assert metrics["wall_sec"] >= 0.0
+    # Пост-хок калибровка (ревью): Platt-поправки в weights.pt и metrics.json совпадают.
+    assert set(metrics["calibration"]) == {"slope", "intercept"}
+    assert blob["calibration"] == metrics["calibration"]
+    assert len(metrics["calibration"]["slope"]) == 2
+    assert len(metrics["calibration"]["intercept"]) == 2
+    assert all(value > 0.0 for value in metrics["calibration"]["slope"])
 
 
 def test_artifacts_record_harm_label(pattern_db: Path, tmp_path: Path) -> None:

@@ -229,6 +229,11 @@ def test_api_metrics_filters():
         assert window and all(row["ts"] == mid for row in window)
         # Inclusivity границ: строка ровно на границе попадает в оба запроса.
         assert client.get("/api/metrics", params={"from": mid}).json()["metrics"][0]["ts"] == mid
+        # Кривое время — 422 (ошибка клиента), не 500 (ревью).
+        for params in ({"from": "not-a-date"}, {"to": "2026-13-40 99:99:99"}):
+            response = client.get("/api/metrics", params=params)
+            assert response.status_code == 422, response.text
+            assert "ожидается время" in response.json()["detail"]
 
 
 def test_static_page():
